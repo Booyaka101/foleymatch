@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install runtime and test dependencies (CPU-lightweight)
+        run: |
+          python -m pip install --upgrade pip
+          pip install \
+            fastapi \
+            "uvicorn[standard]" \
+            python-multipart \
+            duckdb \
+            usearch \
+            soundfile \
+            numpy \
+            scipy \
+            av \
+            pillow \
+            pytest \
+            httpx \
+            build
+          pip install --no-deps -e .
+
+      - name: Run deterministic CPU test suite
+        run: |
+          pytest -v \
+            tests/test_metadata.py \
+            tests/test_motion.py \
+            tests/test_splitter.py \
+            tests/test_store_ranker.py \
+            tests/test_exporter.py \
+            tests/test_api.py
+
+      - name: Build and verify wheel and sdist contents
+        run: |
+          python -m build
+          python - <<'PY'
+          import glob, tarfile, zipfile
+
+          required = {
+              "foleymatch/static/index.html",
+              "foleymatch/static/styles.css",
+              "foleymatch/static/app.js",
+          }
+
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              whl_names = set(zf.namelist())
+          missing_whl = required - whl_names
+          assert not missing_whl, f"Missing static files in wheel: {missing_whl}"
+
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              sdist_names = tf.getnames()
+          for req in required:
+              assert any(n.endswith("/" + req) for n in sdist_names), (
+                  f"Missing {req} in sdist: {sdist_names[:20]}"
+              )
+          print("Verified wheel and sdist static assets cleanly.")
+          PY

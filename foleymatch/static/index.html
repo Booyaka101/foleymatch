@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FoleyMatch Studio | Local Video-to-SFX Workstation</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect x='2' y='4' width='24' height='20' rx='4' fill='%230b0d11' stroke='%23f59e0b' stroke-width='2'/%3E%3Cpath d='M7 14H10L12 9L15 19L17.5 12L19 14H21' fill='none' stroke='%2338bdf8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app" class="studio-shell">
+    <!-- Top Studio Bar -->
+    <header class="topbar">
+      <div class="brand-cluster">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 28 28" fill="none">
+            <rect x="2" y="4" width="24" height="20" rx="4" stroke="#f59e0b" stroke-width="1.8" />
+            <path d="M7 14H10L12 9L15 19L17.5 12L19 14H21" stroke="#38bdf8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="5.5" cy="7.5" r="1" fill="#f59e0b" />
+            <circle cx="5.5" cy="20.5" r="1" fill="#f59e0b" />
+            <circle cx="22.5" cy="7.5" r="1" fill="#f59e0b" />
+            <circle cx="22.5" cy="20.5" r="1" fill="#f59e0b" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">FoleyMatch</span>
+          <span class="brand-sub">PRO STUDIO</span>
+        </div>
+        <div id="vault-badge" class="status-pill" title="Vault index and GPU status">
+          <span id="gpu-led" class="led led-idle"></span>
+          <span id="vault-stats-text" class="mono">0 files / 0 regions</span>
+          <span class="divider-dot"></span>
+          <span id="gpu-status-text" class="mono">Loading model...</span>
+        </div>
+      </div>
+
+      <!-- Search Controls -->
+      <form id="search-form" class="search-cluster" autocomplete="off">
+        <div class="search-input-wrap">
+          <svg class="search-icon" width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <circle cx="9" cy="9" r="6.2" stroke="currentColor" stroke-width="1.8" />
+            <path d="M13.8 13.8L17.5 17.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <input
+            id="search-text"
+            type="text"
+            placeholder="Describe foley or SFX (rain, footsteps, metal door, glass)..."
+            aria-label="Search SFX by text"
+          />
+        </div>
+
+        <div class="control-chip" title="Blend weight between Silent Video and Text embeddings">
+          <label for="video-weight">Vid/Txt</label>
+          <input id="video-weight" type="range" min="0" max="100" value="70" />
+          <span id="video-weight-val" class="mono">70%</span>
+        </div>
+
+        <div class="control-chip" title="Lexical BM25 filename, BWF/iXML, and UCS token boost">
+          <label for="bm25-weight">BM25</label>
+          <input id="bm25-weight" type="range" min="0" max="100" value="25" />
+          <span id="bm25-weight-val" class="mono">25%</span>
+        </div>
+
+        <div class="control-chip duration-chip" title="Filter regions by duration in seconds">
+          <label>Dur(s)</label>
+          <input id="min-dur-s" type="number" min="0" max="60" step="0.1" placeholder="Min" aria-label="Minimum duration seconds" />
+          <span class="sep">-</span>
+          <input id="max-dur-s" type="number" min="0" max="60" step="0.1" placeholder="Max" aria-label="Maximum duration seconds" />
+        </div>
+
+        <select id="pack-filter" class="select-compact" aria-label="Filter by SFX pack">
+          <option value="">All Packs</option>
+        </select>
+
+        <button id="btn-search" type="submit" class="btn btn-primary">Search</button>
+      </form>
+
+      <!-- Indexer & Shortcuts -->
+      <div class="actions-cluster">
+        <button id="btn-toggle-indexer" type="button" class="btn btn-secondary">
+          <svg width="13" height="13" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4H8L9.8 6H16A1.5 1.5 0 0 1 17.5 7.5V15A1.5 1.5 0 0 1 16 16.5H4A1.5 1.5 0 0 1 2.5 15V5.5Z" stroke="currentColor" stroke-width="1.6" />
+          </svg>
+          <span>Index</span>
+        </button>
+        <button id="btn-shortcuts" type="button" class="btn btn-ghost btn-help mono" title="Keyboard shortcuts (?)">?</button>
+      </div>
+    </header>
+
+    <!-- Collapsible Folder Indexer Drawer -->
+    <section id="indexer-drawer" class="indexer-drawer hidden" aria-label="Folder Indexer">
+      <div class="indexer-inner">
+        <div class="indexer-row">
+          <div class="indexer-field">
+            <label for="index-dir-input">SFX Library Directory (Recursive WAV / FLAC / OGG / AIFF / MP3 with BWF/iXML/UCS scan)</label>
+            <input
+              id="index-dir-input"
+              type="text"
+              placeholder="D:\SFX\Sonniss_GDC_2024"
+            />
+          </div>
+          <button id="btn-start-index" type="button" class="btn btn-amber">Start Incremental Index</button>
+          <button id="btn-close-indexer" type="button" class="btn btn-ghost">Close</button>
+        </div>
+        <div id="indexer-status-bar" class="indexer-progress-wrap">
+          <div class="progress-track">
+            <div id="index-progress-fill" class="progress-fill" style="width: 0%;"></div>
+          </div>
+          <div class="indexer-metrics mono">
+            <span id="index-state-label">Status: idle</span>
+            <span id="index-counts-label">0 / 0 files | 0 regions | 0 skipped</span>
+            <span id="index-current-file" class="truncate"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Upper Workspace: Left Video Pane + Right Results Pane -->
+    <main class="workspace-upper">
+      <!-- Left Pane: Silent Video Dropzone & Looping Player -->
+      <section class="pane video-pane" aria-label="Silent Video Reference Player">
+        <div class="pane-header">
+          <div class="pane-title-group">
+            <h2>Silent Video Scene</h2>
+            <span id="video-filename" class="pill-muted mono">No clip loaded</span>
+            <span id="motion-count-pill" class="pill-amber mono hidden">0 hits</span>
+          </div>
+          <div class="pane-actions">
+            <label class="btn btn-ghost btn-xs file-btn">
+              Load Video
+              <input id="video-file-input" type="file" accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm" hidden />
+            </label>
+            <button id="btn-clear-video" type="button" class="btn btn-ghost btn-xs" disabled>Clear</button>
+          </div>
+        </div>
+
+        <!-- Demo Clips Quick-Load Strip (auto-visible when server has demos_dir clips) -->
+        <div id="demo-strip" class="demo-strip hidden" aria-label="Demo Video Clips">
+          <span class="strip-label">DEMO CLIPS:</span>
+          <div id="demo-chips" class="chip-row"></div>
+        </div>
+
+        <div id="video-stage" class="video-stage">
+          <div id="video-dropzone" class="video-dropzone" tabindex="0" role="button" aria-label="Drop silent video file or click to browse">
+            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="2.5" y="4.5" width="19" height="15" rx="2.5" stroke="#64748b" stroke-width="1.5" />
+              <path d="M10 9.5L15 12L10 14.5V9.5Z" fill="#f59e0b" />
+            </svg>
+            <p class="drop-title">Drop Silent MP4 / MOV / WEBM Clip</p>
+            <p class="drop-sub">Or pick a Demo Clip above. Detects visual impact peaks and syncs 3-slot Web Audio foley.</p>
+          </div>
+
+          <div id="video-player-wrap" class="video-player-wrap hidden">
+            <video id="video-el" muted playsinline preload="auto"></video>
+            <span class="video-badge mono">SILENT REF</span>
+          </div>
+        </div>
+
+        <!-- A-B Range Timeline, Motion-Onset Ticks & Transport -->
+        <div class="video-controls">
+          <div class="ab-timeline-wrap">
+            <div class="ab-labels mono">
+              <span>IN: <strong id="ab-in-readout">0.000s</strong></span>
+              <span id="video-timecode" class="timecode-main">00:00.000 / 00:00.000 | F:000</span>
+              <span>OUT: <strong id="ab-out-readout">0.000s</strong></span>
+            </div>
+            <div id="ab-track" class="ab-track" aria-label="Video A-B Loop Scrubber with Motion Hits">
+              <canvas id="motion-energy-canvas" class="motion-energy-canvas" width="520" height="24"></canvas>
+              <div id="ab-selection" class="ab-selection"></div>
+              <div id="motion-ticks-layer" class="motion-ticks-layer"></div>
+              <div id="ab-playhead" class="ab-playhead"></div>
+              <div id="ab-handle-in" class="ab-handle ab-handle-in" title="Drag In Point (A) or press I"></div>
+              <div id="ab-handle-out" class="ab-handle ab-handle-out" title="Drag Out Point (B) or press O"></div>
+            </div>
+          </div>
+
+          <div class="transport-row">
+            <div class="transport-buttons">
+              <button id="btn-frame-back" type="button" class="btn btn-icon" title="Step back 1 frame (Left Arrow)" disabled>-1f</button>
+              <button id="btn-play-pause" type="button" class="btn btn-secondary btn-sm" title="Play / Pause Video + Foley Rack (Space)">Play</button>
+              <button id="btn-frame-fwd" type="button" class="btn btn-icon" title="Step forward 1 frame (Right Arrow)" disabled>+1f</button>
+              <button id="btn-loop-toggle" type="button" class="btn btn-toggle active" title="Loop A-B Region (L)">Loop A-B</button>
+            </div>
+
+            <div class="transport-cta-group">
+              <button id="btn-auto-spot" type="button" class="btn btn-secondary btn-sm" title="Spot selected/top hit to strongest motion impact peak" disabled>
+                Auto-Spot
+              </button>
+              <button id="btn-match-video" type="button" class="btn btn-amber btn-sm" disabled>
+                Match Video Scene
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Pane: Retrieved SFX Results -->
+      <section class="pane results-pane" aria-label="Retrieved SFX Results">
+        <div class="pane-header">
+          <div class="pane-title-group">
+            <h2>Retrieved SFX Results</h2>
+            <span id="results-meta" class="pill-muted mono">Ready</span>
+            <span id="similar-mode-pill" class="pill-cyan mono hidden" title="Click to clear Similar mode"></span>
+          </div>
+          <div class="pane-actions">
+            <label class="btn btn-ghost btn-xs file-btn" title="Search by acoustic similarity to a reference WAV file">
+              Ref Audio WAV
+              <input id="ref-audio-input" type="file" accept="audio/*,.wav,.flac,.ogg,.aiff,.mp3" hidden />
+            </label>
+            <span id="ref-audio-badge" class="pill-cyan mono hidden"></span>
+          </div>
+        </div>
+
+        <!-- UCS Category Filter Chips Strip -->
+        <div id="ucs-strip" class="ucs-strip hidden" aria-label="UCS Category Filters">
+          <span class="strip-label">UCS:</span>
+          <div id="ucs-chips" class="chip-row"></div>
+        </div>
+
+        <div id="results-list" class="results-list">
+          <div class="empty-state">
+            <p class="empty-title">No search executed yet</p>
+            <p class="empty-sub">Enter a text query, pick a Demo Clip, drop a silent MP4 and click Match Video Scene, or upload a reference WAV.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Pane: Multi-Track Interactive Timeline + 3-Slot Foley Audition Rack -->
+    <section class="pane rack-pane" aria-label="3-Slot Multi-Layer Foley Audition Rack">
+      <div class="pane-header rack-header">
+        <div class="pane-title-group">
+          <h2>3-Slot Foley Timeline &amp; Rack</h2>
+          <span class="pill-muted mono">Web Audio Synced</span>
+          <div class="meter-wrap" title="Master Output Level">
+            <span class="meter-label mono">OUT</span>
+            <canvas id="master-meter" width="88" height="12"></canvas>
+          </div>
+        </div>
+
+        <div class="rack-transport-export">
+          <button id="btn-audition-rack" type="button" class="btn btn-secondary btn-xs">Audition Rack</button>
+          <button id="btn-stop-audio" type="button" class="btn btn-ghost btn-xs">Stop</button>
+
+          <div class="export-group" role="group" aria-label="Export Foley Artifacts">
+            <span class="export-label">EXPORT:</span>
+            <button data-export="muxed-mp4" id="btn-export-mp4" type="button" class="btn btn-emerald btn-xs" title="Mux silent reference video + mixed 48kHz stereo AAC foley into playable MP4">Spotted MP4</button>
+            <button data-export="wav-slice" type="button" class="btn btn-export btn-xs" title="Lossless native sample-rate WAV slice of first audible slot">WAV Slice</button>
+            <button data-export="mixed-stem" type="button" class="btn btn-export btn-xs" title="48kHz stereo 24-bit mixed stem of all audible slots">48k Stem</button>
+            <button data-export="reaper-rpp" type="button" class="btn btn-export btn-xs" title="REAPER project (.rpp) with Reference Video Track 1 + spotted WAV items">REAPER .rpp</button>
+            <button data-export="fcpxml" type="button" class="btn btn-export btn-xs" title="DaVinci Resolve / Premiere FCPXML v1.10 timeline with video spine">FCPXML</button>
+            <button data-export="bundle-zip" type="button" class="btn btn-amber btn-xs" title="ZIP bundle with WAVs, video-linked RPP, FCPXML, and LICENSES_USED.txt">Bundle ZIP</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Interactive Multi-Track Timeline (Draggable Waveform Blocks + Trim Handles + Live Playhead) -->
+      <div id="rack-timeline" class="rack-timeline" aria-label="Interactive 3-Track Foley Timeline">
+        <div id="timeline-ruler" class="timeline-ruler mono" title="Click ruler to seek video"></div>
+        <div id="timeline-lanes" class="timeline-lanes">
+          <div class="timeline-lane" data-slot-index="0"><span class="lane-tag mono">S1</span><div class="lane-track"></div></div>
+          <div class="timeline-lane" data-slot-index="1"><span class="lane-tag mono">S2</span><div class="lane-track"></div></div>
+          <div class="timeline-lane" data-slot-index="2"><span class="lane-tag mono">S3</span><div class="lane-track"></div></div>
+          <div id="timeline-playhead" class="timeline-playhead"></div>
+        </div>
+      </div>
+
+      <!-- 3 Channel Control Strips -->
+      <div id="rack-slots" class="rack-slots">
+        <!-- Populated by app.js -->
+      </div>
+    </section>
+
+    <!-- Keyboard Shortcuts Popover Modal -->
+    <div id="shortcuts-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>Keyboard Transport &amp; Spotting Shortcuts</h3>
+          <button id="btn-close-shortcuts" type="button" class="btn btn-ghost btn-xs">Close (Esc)</button>
+        </div>
+        <div class="shortcut-grid mono">
+          <div class="sc-row"><span class="sc-keys"><kbd>Space</kbd></span><span>Play / Pause Video + Web Audio Rack</span></div>
+          <div class="sc-row"><span class="sc-keys"><kbd>I</kbd> / <kbd>O</kbd></span><span>Set A-B Loop In / Out at Playhead</span></div>
+          <div class="sc-row"><span class="sc-keys"><kbd>Left</kbd> / <kbd>Right</kbd></span><span>Frame Step -1f / +1f (24fps)</span></div>
+          <div class="sc-row"><span class="sc-keys"><kbd>Up</kbd> / <kbd>Down</kbd></span><span>Navigate Results + Auto-Audition</span></div>
+          <div class="sc-row"><span class="sc-keys"><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></span><span>Spot Selected Result to Slot 1, 2, or 3</span></div>
+          <div class="sc-row"><span class="sc-keys"><kbd>S</kbd></span><span>Spot Selected Result to Next Slot</span></div>
+          <div class="sc-row"><span class="sc-keys"><kbd>R</kbd></span><span>Find Similar Audio on Selected Result</span></div>
+          <div class="sc-row"><span class="sc-keys"><kbd>L</kbd></span><span>Toggle A-B Loop Mode</span></div>
+          <div class="sc-row"><span class="sc-keys"><kbd>?</kbd></span><span>Toggle This Shortcut Reference</span></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Status Toast -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
