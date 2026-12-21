@@ -2,6 +2,22 @@
 
 All notable changes to FoleyMatch are documented in this file.
 
+## [0.2.0] - 2026-12-21
+
+### Added
+- **Ego-Motion-Compensated ROI Event Slicing (`foleymatch/motion.py`)**:
+  - Added Hann-windowed, soft-regularized 2D FFT phase correlation with sub-pixel parabolic peak refinement and median background residual validation (`estimate_ego_motion`, `compensate_frame_pair`) so global camera panning and handheld jitter no longer trigger false SFX events while preserving hard scene cuts and localized foreground hits.
+  - Added foreground bounding-box localization (`localize_foreground_roi`, `crop_frame_roi`), `peak_frame` / `start_s` / `end_s` / `roi` / `ego_shift` fields on `MotionEvent`, `ego_motion` telemetry on `detect_video_motion`, and `slice_roi_events` for spatial-temporal ROI event slicing with optional cropped RGB frame stacks.
+- **Transient-Peak Frame Alignment (`foleymatch/splitter.py`, `foleymatch/exporter.py`, `foleymatch/ranker.py`, `foleymatch/cli.py`, `foleymatch/server.py`)**:
+  - Added `detect_audio_transient_peak_ms` combining normalized positive spectral flux and short-window RMS attack derivative modulated by local loudness to locate the primary audio impact peak onset.
+  - Added `detect_region_transient_peak_ms`, `compute_transient_alignment`, `align_layer_to_impact`, `align_layers_to_motion_events`, and optional `SpotLayer.target_impact_ms` (plus CLI `--target-impact-ms` and API `target_impact_ms`) to align matched SFX clips directly to visual motion-impulse peak frames with varispeed `semitones` awareness and automatic `trim_start_ms` advance when pre-roll exceeds the target impact timestamp.
+  - Populated `SearchHit.transient_peak_ms` and `SearchHit.recommended_offset_ms` when `SearchRequest.target_impact_ms` is supplied.
+- **Video `energy_curve` vs Audio RMS Envelope ZNCC Reranker (`foleymatch/splitter.py`, `foleymatch/ranker.py`, `foleymatch/server.py`)**:
+  - Added `compute_audio_rms_envelope` and `normalized_envelope_xcorr` computing normalized zero-mean cross-correlation (ZNCC) across bounded temporal lags (`envelope_max_lag_ratio`) between a video event's `energy_curve` and candidate SFX RMS envelopes, blended cleanly into `HybridRanker.search` while preserving backwards compatibility.
+- **Optional USearch `i8` Scalar Quantization (`foleymatch/store.py`, `foleymatch/config.py`, `foleymatch/cli.py`, `foleymatch/server.py`)**:
+  - Added `IndexQuantizationConfig`, `FoleyStore(..., dtype=..., quantization=..., auto_repack=...)`, `FoleyStore.repack_index(...)`, `AppConfig.index_dtype` (`FOLEYMATCH_INDEX_DTYPE`), and `--index-dtype f32|f16|i8` CLI options.
+  - Auto-detected persisted `.usearch` index scalar dtype via `USearchIndex.metadata` to keep existing float32 indexes and persisted `i8` indexes backwards compatible.
+
 ## [0.1.0] - 2026-12-10
 
 ### Added
