@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
+import math
 from pathlib import Path
 
 import av
@@ -200,3 +201,37 @@ def test_ego_motion_isolates_localized_impact_and_slices_roi(tmp_path: Path) -> 
 
     cropped, box = crop_frame_roi(np.zeros((90, 160, 3), dtype=np.uint8), roi)
     assert cropped.shape[:2] == (box[3] - box[1], box[2] - box[0])
+
+
+def test_static_constant_single_frame_and_tiny_frames_no_nan(tmp_path: Path) -> None:
+    # 1. Constant-frame video produces zero events and strictly finite energy_curve
+    const_mp4 = _write_synthetic_silent_mp4(
+        tmp_path / "constant.mp4",
+        num_frames=24,
+        fps=24,
+        impact_frame=None,
+        scene_cut_frame=None,
+    )
+    res_const = detect_video_motion(const_mp4, compensate_ego_motion=True)
+    assert res_const["events"] == []
+    assert res_const["energy_curve"]
+    assert all(math.isfinite(pt["energy"]) and pt["energy"] == 0.0 for pt in res_const["energy_curve"])
+
+    # 2. Single-frame video returns cleanly with zero events and zero ROI slices
+    one_mp4 = _write_synthetic_silent_mp4(
+        tmp_path / "single_frame.mp4",
+        num_frames=1,
+        fps=24,
+        impact_frame=None,
+        scene_cut_frame=None,
+    )
+    res_one = detect_video_motion(one_mp4, compensate_ego_motion=True)
+    assert res_one["events"] == []
+    assert slice_roi_events(one_mp4, include_frames=True) == []
+
+    # 3. Direct tiny frame inputs to estimate_ego_motion never raise or emit NaN
+    for h, w in ((1, 1), (2, 2), (3, 3)):
+        a = np.arange(h * w, dtype=np.float32).reshape(h, w) / max(1, h * w - 1)
+        est = estimate_ego_motion(a, np.flip(a))
+        assert est.applied is False
+        assert math.isfinite(est.dx) and math.isfinite(est.dy) and math.isfinite(est.confidence)

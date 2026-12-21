@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Sequence
 
@@ -10,6 +11,7 @@ import pytest
 import soundfile as sf
 
 from foleymatch.ranker import HybridRanker, SearchRequest, normalized_envelope_xcorr
+from foleymatch.splitter import compute_audio_rms_envelope, detect_audio_transient_peak_ms
 from foleymatch.store import FoleyStore, IndexQuantizationConfig
 
 
@@ -408,3 +410,69 @@ def test_usearch_i8_quantization_and_f32_backwards_compatibility(tmp_path: Path)
         IndexQuantizationConfig(dtype="int4")
     with pytest.raises(ValueError):
         FoleyStore(tmp_path / "bad.duckdb", dtype="f32", quantization=IndexQuantizationConfig(dtype="i8"))
+
+
+def test_silent_audio_reranker_empty_i8_reload_and_repack_rollback(tmp_path: Path) -> None:
+    # 1. Silent audio candidate and non-finite curves remain finite with zero NaN/div-by-zero
+    silent = np.zeros((24_000, 2), dtype=np.float32)
+    peak_ms, conf = detect_audio_transient_peak_ms(silent, 48_000)
+    assert peak_ms == 0.0 and conf == 0.0
+    env = compute_audio_rms_envelope(silent, 48_000, num_bins=64)
+    assert env.shape == (64,) and np.all(env == 0.0)
+    corr_s, lag_s = normalized_envelope_xcorr(np.linspace(0.0, 1.0, 32), env)
+    assert corr_s == 0.0 and lag_s == 0
+    corr_nan, lag_nan = normalized_envelope_xcorr(
+        np.array([0.0, float("nan"), 1.0, 0.5]),
+        np.linspace(0.0, 1.0, 32),
+    )
+    assert corr_nan == 0.0 and lag_nan == 0
+
+    lib = tmp_path / "silent_lib"
+    lib.mkdir(parents=True, exist_ok=True)
+    sf.write(str(lib / "SILENT_Test_01.wav"), silent, 48_000, subtype="PCM_16")
+    db_silent = tmp_path / "silent.duckdb"
+    embedder = _DeterministicTestEmbedder()
+    with FoleyStore(db_silent, dtype="i8") as store:
+        store.index_directory(lib, embedder)
+        ranker = HybridRanker(store, embedder=embedder)
+        hits = ranker.search(
+            SearchRequest(
+                text="silent",
+                energy_curve=[{"time_s": i * 0.1, "energy": float(i == 5)} for i in range(10)],
+                envelope_weight=0.5,
+                target_impact_ms=500,
+                top_k=5,
+            )
+        )
+        assert len(hits) == 1
+        assert math.isfinite(hits[0].score)
+        assert hits[0].envelope_score == 0.0
+        assert hits[0].transient_peak_ms == 0
+        assert hits[0].recommended_offset_ms == 500
+
+    # 2. Empty i8 index persists and reloads with dtype='i8'
+    db_empty = tmp_path / "empty_i8.duckdb"
+    with FoleyStore(db_empty, embedding_dim=16, dtype="i8") as empty_st:
+        assert empty_st.index_dtype == "i8"
+        empty_st.save()
+    with FoleyStore(db_empty, embedding_dim=16) as reloaded_empty:
+        assert reloaded_empty.index_dtype == "i8"
+        assert reloaded_empty.get_stats()["vector_count"] == 0
+
+    # 3. repack_index rolls back cleanly on save failure without corrupting memory or disk
+    db_rb = tmp_path / "rollback.duckdb"
+    rng = np.random.default_rng(123)
+    vec = rng.standard_normal(16).astype(np.float32)
+    vec /= np.linalg.norm(vec)
+    with FoleyStore(db_rb, embedding_dim=16, dtype="f32") as st_rb:
+        st_rb._index.add(1, vec)
+        st_rb.save()
+        orig_bytes = st_rb.index_path.read_bytes()
+        orig_path = st_rb.index_path
+        st_rb.index_path = tmp_path / "missing_dir" / "fail.usearch"
+        with pytest.raises((OSError, RuntimeError)):
+            st_rb.repack_index("i8", save=True)
+        assert st_rb.index_dtype == "f32"
+        assert st_rb.search_vector(vec, limit=1)[0][0] == 1
+        st_rb.index_path = orig_path
+        assert orig_path.read_bytes() == orig_bytes

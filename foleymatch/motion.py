@@ -158,6 +158,9 @@ def _estimate_and_warp_pair(
     full_mask = np.ones((h, w), dtype=bool)
     zero_est = EgoMotionEstimate(dx=0.0, dy=0.0, magnitude=0.0, confidence=0.0, applied=False)
 
+    if h < 4 or w < 4:
+        return raw_diff, prev_gray, full_mask, zero_est
+
     if float(np.std(prev_gray)) < 1e-4 or float(np.std(curr_gray)) < 1e-4:
         return raw_diff, prev_gray, full_mask, zero_est
 
