@@ -8,7 +8,7 @@ import tempfile
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Sequence
@@ -19,7 +19,11 @@ import soundfile as sf
 from scipy import signal
 
 from foleymatch.motion import probe_video_info
-from foleymatch.splitter import read_audio_file, windows_safe_path
+from foleymatch.splitter import (
+    detect_audio_transient_peak_ms,
+    read_audio_file,
+    windows_safe_path,
+)
 from foleymatch.store import FoleyStore
 
 _LOSSLESS_WAV_SUBTYPES: frozenset[str] = frozenset(
@@ -41,6 +45,21 @@ class SpotLayer:
     mute: bool = False
     fade_in_ms: int = 10
     fade_out_ms: int = 10
+    target_impact_ms: int | None = None
+
+
+@dataclass(slots=True)
+class TransientAlignment:
+    """Result of aligning an SFX layer's peak transient onset to a video impact frame."""
+
+    layer: SpotLayer
+    target_impact_ms: int
+    target_frame: int | None
+    audio_transient_ms: float
+    confidence: float
+    offset_ms: int
+    trim_start_ms: int
+    residual_ms: float
 
 
 def _sanitize_filename(name: str, fallback: str = "export") -> str:
@@ -68,6 +87,190 @@ def _resolve_slice_bounds_ms(
     rel_start = max(0, min(reg_dur - 1, int(trim_start_ms)))
     rel_end = reg_dur if trim_end_ms is None else max(rel_start + 1, min(reg_dur, int(trim_end_ms)))
     return reg_start + rel_start, reg_start + rel_end
+
+
+def detect_region_transient_peak_ms(
+    store: FoleyStore,
+    region_id: int,
+    *,
+    trim_start_ms: int = 0,
+    trim_end_ms: int | None = None,
+) -> tuple[float, float]:
+    """Detect the primary peak transient onset (ms relative to trimmed clip start) for a region."""
+    region = _require_region(store, region_id)
+    abs_start_ms, abs_end_ms = _resolve_slice_bounds_ms(
+        region,
+        trim_start_ms=trim_start_ms,
+        trim_end_ms=trim_end_ms,
+    )
+    audio_2d, src_sr, _ = read_audio_file(
+        region["file_path"],
+        start_ms=abs_start_ms,
+        end_ms=abs_end_ms,
+    )
+    return detect_audio_transient_peak_ms(audio_2d, src_sr)
+
+
+def compute_transient_alignment(
+    store: FoleyStore,
+    layer: SpotLayer,
+    impact_time_ms: int | None = None,
+    *,
+    impact_frame: int | None = None,
+    fps: float | None = None,
+    snap_to_frame: bool = False,
+) -> TransientAlignment:
+    """Align a SpotLayer so its audio peak transient onset lands directly on a visual impact frame.
+
+    When the clip's transient peak occurs later than ``impact_time_ms``, timeline offset is clamped
+    to 0 ms and ``trim_start_ms`` is advanced proportionally so the transient still hits on frame.
+    """
+    if impact_frame is not None and fps is not None and fps > 0.0:
+        resolved_frame: int | None = max(0, int(impact_frame))
+        target_ms = int(round(resolved_frame * 1000.0 / float(fps)))
+    elif impact_time_ms is not None:
+        raw_target_ms = max(0, int(impact_time_ms))
+        if snap_to_frame and fps is not None and fps > 0.0:
+            resolved_frame = max(0, int(round(raw_target_ms * float(fps) / 1000.0)))
+            target_ms = int(round(resolved_frame * 1000.0 / float(fps)))
+        else:
+            resolved_frame = (
+                max(0, int(round(raw_target_ms * float(fps) / 1000.0)))
+                if (fps is not None and fps > 0.0)
+                else None
+            )
+            target_ms = raw_target_ms
+    else:
+        raise ValueError("Specify either impact_time_ms or (impact_frame and fps)")
+
+    region = _require_region(store, layer.region_id)
+    abs_start_ms, abs_end_ms = _resolve_slice_bounds_ms(
+        region,
+        trim_start_ms=layer.trim_start_ms,
+        trim_end_ms=layer.trim_end_ms,
+    )
+    slice_dur_ms = max(1, abs_end_ms - abs_start_ms)
+
+    audio_2d, src_sr, _ = read_audio_file(
+        region["file_path"],
+        start_ms=abs_start_ms,
+        end_ms=abs_end_ms,
+    )
+    raw_peak_ms, confidence = detect_audio_transient_peak_ms(audio_2d, src_sr)
+    playrate = 2.0 ** (float(layer.semitones) / 12.0)
+    played_peak_ms = raw_peak_ms / playrate
+
+    desired_offset = float(target_ms) - played_peak_ms
+    new_trim_start = int(layer.trim_start_ms)
+    if desired_offset >= 0.0:
+        new_offset_ms = int(round(desired_offset))
+        effective_hit_ms = new_offset_ms + played_peak_ms
+    else:
+        # Advance clip trim_start_ms when pre-roll exceeds target impact time.
+        new_offset_ms = 0
+        trim_advance_src = int(round((-desired_offset) * playrate))
+        max_advance = max(0, slice_dur_ms - 10)
+        applied_advance = min(max_advance, max(0, trim_advance_src))
+        new_trim_start = int(layer.trim_start_ms) + applied_advance
+        effective_hit_ms = max(0.0, played_peak_ms - (applied_advance / playrate))
+
+    aligned_layer = replace(
+        layer,
+        offset_ms=new_offset_ms,
+        trim_start_ms=new_trim_start,
+        target_impact_ms=None,
+    )
+    residual = round(effective_hit_ms - float(target_ms), 3)
+    return TransientAlignment(
+        layer=aligned_layer,
+        target_impact_ms=target_ms,
+        target_frame=resolved_frame,
+        audio_transient_ms=round(played_peak_ms, 3),
+        confidence=confidence,
+        offset_ms=new_offset_ms,
+        trim_start_ms=new_trim_start,
+        residual_ms=residual,
+    )
+
+
+def align_layer_to_impact(
+    store: FoleyStore,
+    layer: SpotLayer,
+    impact_time_ms: int | None = None,
+    *,
+    impact_frame: int | None = None,
+    fps: float | None = None,
+    snap_to_frame: bool = False,
+) -> SpotLayer:
+    """Return a copy of ``layer`` aligned by its audio peak transient onset to an impact frame."""
+    return compute_transient_alignment(
+        store,
+        layer,
+        impact_time_ms,
+        impact_frame=impact_frame,
+        fps=fps,
+        snap_to_frame=snap_to_frame,
+    ).layer
+
+
+def align_layers_to_motion_events(
+    store: FoleyStore,
+    layers: Sequence[SpotLayer],
+    events: Sequence[dict[str, Any]],
+    *,
+    fps: float | None = None,
+    snap_to_frame: bool = True,
+    include_scene_cuts: bool = False,
+) -> list[TransientAlignment]:
+    """Align a sequence of SpotLayers to chronological visual motion impact events."""
+    candidates = [
+        ev for ev in events if include_scene_cuts or str(ev.get("kind", "impact")) == "impact"
+    ]
+    if not candidates:
+        candidates = list(events)
+    if not candidates:
+        raise ValueError("No motion events available for transient alignment")
+
+    results: list[TransientAlignment] = []
+    for idx, layer in enumerate(layers):
+        ev = candidates[idx % len(candidates)]
+        ev_frame = ev.get("peak_frame")
+        ev_ms = int(ev.get("time_ms", round(float(ev.get("time_s", 0.0)) * 1000.0)))
+        results.append(
+            compute_transient_alignment(
+                store,
+                layer,
+                impact_time_ms=ev_ms,
+                impact_frame=int(ev_frame) if (ev_frame is not None and snap_to_frame and fps) else None,
+                fps=fps,
+                snap_to_frame=snap_to_frame,
+            )
+        )
+    return results
+
+
+def _resolve_spot_layers(
+    store: FoleyStore,
+    layers: Sequence[SpotLayer],
+    *,
+    fps: float | None = None,
+) -> list[SpotLayer]:
+    """Resolve any SpotLayers that request automatic transient-peak impact alignment."""
+    resolved: list[SpotLayer] = []
+    for layer in layers:
+        if layer.target_impact_ms is not None and not layer.mute:
+            resolved.append(
+                align_layer_to_impact(
+                    store,
+                    layer,
+                    impact_time_ms=layer.target_impact_ms,
+                    fps=fps,
+                    snap_to_frame=fps is not None,
+                )
+            )
+        else:
+            resolved.append(layer)
+    return resolved
 
 
 def _ensure_stereo(audio_2d: np.ndarray) -> np.ndarray:
@@ -156,6 +359,7 @@ def render_mixed_stem_array(
     clamp_to_duration: bool = False,
 ) -> np.ndarray:
     """Render multi-layer spotted SFX mixdown into a peak-limited float32 stereo array."""
+    resolved_layers = _resolve_spot_layers(store, layers)
     target_sr = int(sample_rate)
     rendered: list[tuple[int, np.ndarray]] = []
     target_frames = (
@@ -165,7 +369,7 @@ def render_mixed_stem_array(
     )
     max_end_frame = target_frames
 
-    for layer in layers:
+    for layer in resolved_layers:
         if layer.mute:
             continue
         region = _require_region(store, layer.region_id)
@@ -276,10 +480,11 @@ def export_muxed_mp4(
     vid_info = probe_video_info(vid_path)
     target_ms = int(total_duration_ms) if total_duration_ms is not None else int(vid_info["duration_ms"])
     target_sr = int(sample_rate)
+    resolved_layers = _resolve_spot_layers(store, layers, fps=float(vid_info["fps"]))
 
     mix_stereo = render_mixed_stem_array(
         store,
-        layers,
+        resolved_layers,
         total_duration_ms=target_ms,
         sample_rate=target_sr,
         clamp_to_duration=True,
@@ -446,7 +651,8 @@ def export_reaper_rpp(
             ]
         )
 
-    for idx, layer in enumerate(layers, start=1):
+    aligned_layers = _resolve_spot_layers(store, layers, fps=proj_fps)
+    for idx, layer in enumerate(aligned_layers, start=1):
         region = _require_region(store, layer.region_id)
         abs_start_ms, abs_end_ms = _resolve_slice_bounds_ms(
             region,
@@ -588,11 +794,12 @@ def export_fcpxml(
             },
         )
 
+    aligned_layers = _resolve_spot_layers(store, layers, fps=seq_fps)
     resolved_layers: list[tuple[SpotLayer, dict[str, Any], int, int, str]] = []
     asset_id_by_path: dict[str, str] = {}
     max_end_ms = float(max(total_duration_ms or 0, vid_dur_ms or 0))
 
-    for layer in layers:
+    for layer in aligned_layers:
         if layer.mute:
             continue
         region = _require_region(store, layer.region_id)
@@ -835,6 +1042,14 @@ def export_bundle_zip(
     if not layers:
         raise ValueError("Cannot export bundle with zero layers")
 
+    resolved_fps = float(fps)
+    if video_path is not None and Path(video_path).is_file():
+        try:
+            resolved_fps = float(probe_video_info(video_path)["fps"])
+        except Exception:
+            pass
+    aligned_layers = _resolve_spot_layers(store, layers, fps=resolved_fps)
+
     safe_proj = _sanitize_filename(project_name, fallback="FoleyMatch_Export")
     dest = Path(out_path).resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -845,7 +1060,7 @@ def export_bundle_zip(
         slices_dir.mkdir(parents=True, exist_ok=True)
 
         files_to_zip: list[tuple[Path, str]] = []
-        for idx, layer in enumerate(layers, start=1):
+        for idx, layer in enumerate(aligned_layers, start=1):
             region = _require_region(store, layer.region_id)
             stem = _sanitize_filename(Path(region["filename"]).stem, fallback=f"region_{layer.region_id}")
             slice_name = f"{idx:02d}_{stem}_r{layer.region_id}.wav"
@@ -860,7 +1075,7 @@ def export_bundle_zip(
 
         mix_path = export_mixed_stem(
             store,
-            layers,
+            aligned_layers,
             tmp / f"{safe_proj}_mix_48k_24bit.wav",
             total_duration_ms=total_duration_ms,
         )
@@ -868,10 +1083,10 @@ def export_bundle_zip(
 
         rpp_path = export_reaper_rpp(
             store,
-            layers,
+            aligned_layers,
             tmp / f"{safe_proj}.rpp",
             project_name=project_name,
-            fps=fps,
+            fps=resolved_fps,
             video_path=video_path,
             video_duration_ms=total_duration_ms,
         )
@@ -879,17 +1094,17 @@ def export_bundle_zip(
 
         fcpxml_path = export_fcpxml(
             store,
-            layers,
+            aligned_layers,
             tmp / f"{safe_proj}.fcpxml",
             project_name=project_name,
-            fps=fps,
+            fps=resolved_fps,
             total_duration_ms=total_duration_ms,
             video_path=video_path,
         )
         files_to_zip.append((fcpxml_path, fcpxml_path.name))
 
         ledger_path = tmp / "LICENSES_USED.txt"
-        build_licenses_ledger(store, [layer.region_id for layer in layers], out_path=ledger_path)
+        build_licenses_ledger(store, [layer.region_id for layer in aligned_layers], out_path=ledger_path)
         files_to_zip.append((ledger_path, "LICENSES_USED.txt"))
 
         with zipfile.ZipFile(windows_safe_path(dest), mode="w", compression=zipfile.ZIP_DEFLATED) as zf:

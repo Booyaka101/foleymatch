@@ -41,6 +41,8 @@ def _build_config(args: argparse.Namespace) -> AppConfig:
         overrides["demos_dir"] = Path(args.demos_dir)
     if getattr(args, "batch_size", None) is not None:
         overrides["audio_batch_size"] = int(args.batch_size)
+    if getattr(args, "index_dtype", None):
+        overrides["index_dtype"] = args.index_dtype
     cfg = AppConfig.from_env(**overrides)
     cfg.ensure_dirs()
     return cfg
@@ -51,6 +53,7 @@ def _open_store(cfg: AppConfig) -> FoleyStore:
         cfg.db_path,
         index_path=cfg.resolved_index_path,
         embedding_dim=cfg.embedding_dim,
+        dtype=cfg.index_dtype,
     )
 
 
@@ -176,6 +179,11 @@ def _load_layers_from_args(args: argparse.Namespace) -> list[SpotLayer]:
                 mute=bool(item.get("mute", False)),
                 fade_in_ms=int(item.get("fade_in_ms", 10)),
                 fade_out_ms=int(item.get("fade_out_ms", 10)),
+                target_impact_ms=(
+                    int(item["target_impact_ms"])
+                    if item.get("target_impact_ms") is not None
+                    else None
+                ),
             )
             for item in raw
         ]
@@ -190,6 +198,7 @@ def _load_layers_from_args(args: argparse.Namespace) -> list[SpotLayer]:
                 trim_end_ms=args.trim_end_ms,
                 fade_in_ms=int(args.fade_in_ms),
                 fade_out_ms=int(args.fade_out_ms),
+                target_impact_ms=getattr(args, "target_impact_ms", None),
             )
         ]
     raise ValueError("Specify either --region <id> or --layers-json <path>")
@@ -298,6 +307,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_index.add_argument("--device", help="Torch device override (e.g. cuda, cpu).")
     p_index.add_argument("--batch-size", type=int, help="GPU audio embedding batch size override.")
     p_index.add_argument("--max-region-s", type=float, help="Max region length in seconds (<=29.5).")
+    p_index.add_argument(
+        "--index-dtype",
+        choices=("f32", "f16", "i8"),
+        help="USearch HNSW vector scalar quantization dtype (default: f32).",
+    )
     p_index.add_argument("--json", action="store_true", help="Output summary as JSON.")
     p_index.set_defaults(func=_cmd_index)
 
@@ -347,6 +361,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--video", help="Reference video path (required for muxed-mp4; optional for RPP/FCPXML/ZIP).")
     p_export.add_argument("--db", help="Path to DuckDB vault file.")
     p_export.add_argument("--offset-ms", type=int, default=0, help="Single-region offset in ms.")
+    p_export.add_argument(
+        "--target-impact-ms",
+        type=int,
+        help="Align clip peak transient onset directly to this video impact timestamp (ms).",
+    )
     p_export.add_argument("--gain-db", type=float, default=0.0, help="Single-region gain in dB.")
     p_export.add_argument("--semitones", type=float, default=0.0, help="Single-region pitch shift in semitones.")
     p_export.add_argument("--trim-start-ms", type=int, default=0, help="Trim start offset within region (ms).")
@@ -370,6 +389,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="WeMM model variant (default: auto, picks 3b on >=12GB VRAM else 0.9b).",
     )
     p_serve.add_argument("--device", help="Torch device override.")
+    p_serve.add_argument(
+        "--index-dtype",
+        choices=("f32", "f16", "i8"),
+        help="USearch HNSW vector scalar quantization dtype (default: f32).",
+    )
     p_serve.set_defaults(func=_cmd_serve)
 
     return parser

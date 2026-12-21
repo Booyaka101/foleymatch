@@ -7,13 +7,16 @@ import math
 import os
 import threading
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
 import duckdb
 import numpy as np
 from usearch.index import Index as USearchIndex
+from usearch.index import ScalarKind
 
+from foleymatch.config import VALID_INDEX_DTYPES
 from foleymatch.splitter import (
     DEFAULT_MAX_REGION_MS,
     DEFAULT_OVERLAP_MS,
@@ -28,6 +31,66 @@ from foleymatch.splitter import (
 )
 
 DEFAULT_EMBEDDING_DIM: int = 512
+DEFAULT_INDEX_DTYPE: str = "f32"
+
+_SCALAR_KIND_TO_DTYPE: dict[ScalarKind, str] = {
+    ScalarKind.F32: "f32",
+    ScalarKind.F16: "f16",
+    ScalarKind.I8: "i8",
+}
+
+
+def _normalize_index_dtype(dtype: str) -> str:
+    """Validate and normalize a USearch scalar quantization dtype string."""
+    cleaned = str(dtype).strip().lower()
+    if cleaned not in VALID_INDEX_DTYPES:
+        raise ValueError(
+            f"Unsupported USearch index dtype {dtype!r}; expected one of {VALID_INDEX_DTYPES}"
+        )
+    return cleaned
+
+
+def _scalar_kind_to_dtype(kind: Any) -> str:
+    """Convert a USearch ScalarKind enum (or string) into canonical dtype label."""
+    if isinstance(kind, ScalarKind) and kind in _SCALAR_KIND_TO_DTYPE:
+        return _SCALAR_KIND_TO_DTYPE[kind]
+    name = str(getattr(kind, "name", kind)).strip().lower()
+    if name in VALID_INDEX_DTYPES:
+        return name
+    return DEFAULT_INDEX_DTYPE
+
+
+def _detect_persisted_index_dtype(index_path: Path) -> str | None:
+    """Inspect a persisted .usearch index header to detect its scalar dtype."""
+    if not index_path.exists() or index_path.stat().st_size == 0:
+        return None
+    try:
+        meta = USearchIndex.metadata(str(index_path))
+        if isinstance(meta, dict) and "kind_scalar" in meta:
+            return _scalar_kind_to_dtype(meta["kind_scalar"])
+    except Exception:
+        return None
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class IndexQuantizationConfig:
+    """Explicit USearch HNSW scalar quantization and graph construction configuration."""
+
+    dtype: str = DEFAULT_INDEX_DTYPE
+    connectivity: int = 16
+    expansion_add: int = 128
+    expansion_search: int = 64
+
+    def __post_init__(self) -> None:
+        norm_dtype = _normalize_index_dtype(self.dtype)
+        object.__setattr__(self, "dtype", norm_dtype)
+        if int(self.connectivity) < 2:
+            raise ValueError(f"connectivity must be >= 2, got {self.connectivity}")
+        if int(self.expansion_add) < 1:
+            raise ValueError(f"expansion_add must be >= 1, got {self.expansion_add}")
+        if int(self.expansion_search) < 1:
+            raise ValueError(f"expansion_search must be >= 1, got {self.expansion_search}")
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS licenses (
@@ -205,6 +268,10 @@ class FoleyStore:
         db_path: str | Path,
         index_path: str | Path | None = None,
         embedding_dim: int = DEFAULT_EMBEDDING_DIM,
+        *,
+        dtype: str | None = None,
+        quantization: IndexQuantizationConfig | None = None,
+        auto_repack: bool = False,
     ) -> None:
         self.db_path = Path(db_path).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -217,6 +284,19 @@ class FoleyStore:
         self.embedding_dim = int(embedding_dim)
         self._lock = threading.RLock()
 
+        if quantization is not None and dtype is not None:
+            norm_dt = _normalize_index_dtype(dtype)
+            if norm_dt != quantization.dtype:
+                raise ValueError(
+                    f"Conflicting dtype={dtype!r} and quantization.dtype={quantization.dtype!r}"
+                )
+        explicit_quant = quantization is not None or dtype is not None
+        requested_q = (
+            quantization
+            if quantization is not None
+            else IndexQuantizationConfig(dtype=dtype or DEFAULT_INDEX_DTYPE)
+        )
+
         self._conn = duckdb.connect(str(self.db_path))
         self._conn.execute(_SCHEMA_SQL)
         # Idempotent v2 schema migrations for pre-existing vaults.
@@ -224,9 +304,29 @@ class FoleyStore:
         self._conn.execute("ALTER TABLE files ADD COLUMN IF NOT EXISTS cat_id VARCHAR")
         self._conn.execute("ALTER TABLE files ADD COLUMN IF NOT EXISTS bwf_meta VARCHAR")
 
-        self._index = USearchIndex(ndim=self.embedding_dim, metric="cos", dtype="f32")
-        if self.index_path.exists() and self.index_path.stat().st_size > 0:
+        has_existing_index = self.index_path.exists() and self.index_path.stat().st_size > 0
+        persisted_dtype = _detect_persisted_index_dtype(self.index_path) if has_existing_index else None
+        active_dtype = persisted_dtype if (has_existing_index and persisted_dtype is not None) else requested_q.dtype
+
+        self._quantization = IndexQuantizationConfig(
+            dtype=active_dtype,
+            connectivity=requested_q.connectivity,
+            expansion_add=requested_q.expansion_add,
+            expansion_search=requested_q.expansion_search,
+        )
+        self._index = self._build_index(self._quantization)
+        if has_existing_index:
             self._index.load(str(self.index_path))
+            loaded_dtype = _scalar_kind_to_dtype(self._index.dtype)
+            if loaded_dtype != self._quantization.dtype:
+                self._quantization = IndexQuantizationConfig(
+                    dtype=loaded_dtype,
+                    connectivity=self._quantization.connectivity,
+                    expansion_add=self._quantization.expansion_add,
+                    expansion_search=self._quantization.expansion_search,
+                )
+            if auto_repack and explicit_quant and requested_q.dtype != self._quantization.dtype:
+                self.repack_index(requested_q, save=True)
 
         # Cached in-memory BM25 structures, rebuilt lazily after mutations.
         self._bm25_dirty = True
@@ -234,6 +334,65 @@ class FoleyStore:
         self._bm25_df: dict[str, int] = {}
         self._bm25_avgdl: float = 1.0
         self._bm25_vocab: tuple[str, ...] = ()
+
+    def _build_index(self, qcfg: IndexQuantizationConfig) -> USearchIndex:
+        return USearchIndex(
+            ndim=self.embedding_dim,
+            metric="cos",
+            dtype=qcfg.dtype,
+            connectivity=qcfg.connectivity,
+            expansion_add=qcfg.expansion_add,
+            expansion_search=qcfg.expansion_search,
+        )
+
+    @property
+    def index_dtype(self) -> str:
+        """Active USearch scalar quantization dtype ('f32', 'f16', or 'i8')."""
+        return self._quantization.dtype
+
+    @property
+    def quantization(self) -> IndexQuantizationConfig:
+        """Active USearch quantization and HNSW configuration."""
+        return self._quantization
+
+    def repack_index(
+        self,
+        target: str | IndexQuantizationConfig,
+        *,
+        save: bool = True,
+    ) -> dict[str, Any]:
+        """Rebuild the in-memory and persisted USearch index with a new scalar dtype (e.g. 'i8')."""
+        target_q = (
+            target
+            if isinstance(target, IndexQuantizationConfig)
+            else IndexQuantizationConfig(
+                dtype=_normalize_index_dtype(target),
+                connectivity=self._quantization.connectivity,
+                expansion_add=self._quantization.expansion_add,
+                expansion_search=self._quantization.expansion_search,
+            )
+        )
+        with self._lock:
+            prev_dtype = self._quantization.dtype
+            new_index = self._build_index(target_q)
+            keys = [int(k) for k in self._index.keys]
+            repacked = 0
+            for key in keys:
+                vec = self.get_region_vector(key)
+                if vec is not None:
+                    new_index.add(key, vec)
+                    repacked += 1
+            self._index = new_index
+            self._quantization = target_q
+            if save:
+                self._index.save(str(self.index_path))
+            index_bytes = self.index_path.stat().st_size if self.index_path.exists() else 0
+            return {
+                "previous_dtype": prev_dtype,
+                "index_dtype": self._quantization.dtype,
+                "vector_count": repacked,
+                "index_bytes": int(index_bytes),
+            }
 
     def __enter__(self) -> "FoleyStore":
         return self
@@ -577,6 +736,7 @@ class FoleyStore:
                 "db_path": str(self.db_path),
                 "index_path": str(self.index_path),
                 "embedding_dim": self.embedding_dim,
+                "index_dtype": self.index_dtype,
             }
 
     def _list_grouped_counts(

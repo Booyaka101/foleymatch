@@ -716,6 +716,132 @@ def _compute_waveform_peaks(mono: np.ndarray, num_points: int = DEFAULT_WAVEFORM
     return peaks
 
 
+def compute_audio_rms_envelope(
+    samples: np.ndarray,
+    sample_rate: int,
+    num_bins: int = 64,
+) -> np.ndarray:
+    """Compute a deterministic fixed-length RMS amplitude envelope for an audio clip."""
+    del sample_rate  # Kept in signature for caller symmetry with audio DSP helpers.
+    bins = max(1, int(num_bins))
+    arr = np.asarray(samples, dtype=np.float64)
+    if arr.size == 0:
+        return np.zeros(bins, dtype=np.float32)
+    mono = arr.mean(axis=1) if arr.ndim == 2 else arr.reshape(-1)
+    n = int(mono.shape[0])
+    if n == 0:
+        return np.zeros(bins, dtype=np.float32)
+
+    if n < bins:
+        raw = np.abs(mono)
+        src_x = np.linspace(0.0, 1.0, n, dtype=np.float64)
+        dst_x = np.linspace(0.0, 1.0, bins, dtype=np.float64)
+        return np.interp(dst_x, src_x, raw).astype(np.float32)
+
+    edges = np.linspace(0, n, bins + 1, dtype=np.int64)
+    sq = np.square(mono)
+    env = np.zeros(bins, dtype=np.float32)
+    for i in range(bins):
+        lo, hi = int(edges[i]), int(edges[i + 1])
+        if hi > lo:
+            env[i] = float(math.sqrt(float(np.mean(sq[lo:hi]))))
+    return env
+
+
+def detect_audio_transient_peak_ms(
+    samples: np.ndarray,
+    sample_rate: int,
+    *,
+    frame_ms: float = 16.0,
+    hop_ms: float = 5.0,
+) -> tuple[float, float]:
+    """Locate the primary transient onset peak in ms via spectral flux + RMS attack envelope.
+
+    Returns ``(peak_time_ms, confidence)`` where ``confidence`` is in ``[0.0, 1.0]``.
+    """
+    sr = max(1, int(sample_rate))
+    arr = np.asarray(samples, dtype=np.float64)
+    if arr.size == 0:
+        return 0.0, 0.0
+    mono = arr.mean(axis=1) if arr.ndim == 2 else arr.reshape(-1)
+    n = int(mono.shape[0])
+    if n < 8:
+        return 0.0, 0.0
+
+    peak_amp = float(np.max(np.abs(mono)))
+    if peak_amp < 1e-6:
+        return 0.0, 0.0
+
+    # Target ~16 ms STFT window rounded to a power of two, and ~5 ms hop.
+    target_win = max(32, int(round(frame_ms * sr / 1000.0)))
+    n_fft = 1 << max(5, int(math.ceil(math.log2(target_win))))
+    n_fft = min(n_fft, 4096)
+    if n < n_fft:
+        n_fft = max(16, 1 << max(4, n.bit_length() - 1))
+    hop = max(1, min(n_fft // 2, int(round(hop_ms * sr / 1000.0))))
+
+    starts = np.arange(0, max(1, n - n_fft + 1), hop, dtype=np.int64)
+    if starts.size < 2:
+        peak_sample = int(np.argmax(np.abs(mono)))
+        return round(peak_sample * 1000.0 / sr, 3), 1.0
+
+    window = np.hanning(n_fft)
+    n_frames = int(starts.size)
+    rms_env = np.zeros(n_frames, dtype=np.float64)
+    flux = np.zeros(n_frames, dtype=np.float64)
+    prev_mag: np.ndarray | None = None
+
+    for idx, s in enumerate(starts):
+        seg = mono[int(s) : int(s) + n_fft]
+        if seg.size < n_fft:
+            seg = np.pad(seg, (0, n_fft - seg.size))
+        rms_env[idx] = math.sqrt(float(np.mean(np.square(seg))) + 1e-18)
+        mag = np.abs(np.fft.rfft(seg * window))
+        if prev_mag is not None:
+            flux[idx] = float(np.sum(np.maximum(0.0, mag - prev_mag)))
+        else:
+            flux[idx] = float(np.sum(mag)) * 0.5
+        prev_mag = mag
+
+    # Positive RMS attack derivative captures sharp envelope rises cleanly.
+    attack = np.maximum(0.0, np.diff(rms_env, prepend=0.0))
+
+    max_flux = float(np.max(flux))
+    max_attack = float(np.max(attack))
+    max_rms = float(np.max(rms_env))
+    flux_norm = (flux / max_flux) if max_flux > 1e-12 else np.zeros_like(flux)
+    attack_norm = (attack / max_attack) if max_attack > 1e-12 else np.zeros_like(attack)
+    rms_norm = (rms_env / max_rms) if max_rms > 1e-12 else np.zeros_like(rms_env)
+
+    # Combine spectral flux and attack derivative, modulated by local loudness so
+    # tiny noise-floor clicks never outrank the main foley impact transient.
+    energy_gate = np.clip(0.25 + 0.75 * np.sqrt(rms_norm), 0.0, 1.0)
+    onset_curve = (0.55 * flux_norm + 0.45 * attack_norm) * energy_gate
+
+    best_idx = int(np.argmax(onset_curve))
+    best_val = float(onset_curve[best_idx])
+    mean_val = float(np.mean(onset_curve))
+    confidence = float(np.clip((best_val - mean_val) / max(best_val, 1e-9), 0.0, 1.0))
+
+    # Refine peak timestamp within the winning analysis frame's local attack window.
+    frame_start = int(starts[best_idx])
+    frame_end = min(n, frame_start + n_fft)
+    local_seg = np.abs(mono[frame_start:frame_end])
+    if local_seg.size > 0:
+        local_max = float(np.max(local_seg))
+        if local_max > 1e-6:
+            # First sample in the winning frame reaching 70% of the local transient crest.
+            hit_rel = int(np.argmax(local_seg >= 0.70 * local_max))
+            peak_sample = frame_start + hit_rel
+        else:
+            peak_sample = frame_start
+    else:
+        peak_sample = frame_start
+
+    peak_ms = max(0.0, peak_sample * 1000.0 / float(sr))
+    return round(peak_ms, 3), round(confidence, 4)
+
+
 def analyze_audio_file(
     file_path: str | Path,
     root_dir: str | Path,

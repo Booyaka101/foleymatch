@@ -9,6 +9,9 @@ from typing import Literal
 
 ModelVariant = Literal["auto", "0.9b", "3b"]
 ResolvedModelVariant = Literal["0.9b", "3b"]
+IndexDtype = Literal["f32", "f16", "i8"]
+
+VALID_INDEX_DTYPES: tuple[str, ...] = ("f32", "f16", "i8")
 
 MODEL_VARIANTS: dict[str, str] = {
     "0.9b": "tencent/WeMM-Embedding-Omni-0.9B",
@@ -88,6 +91,7 @@ class AppConfig:
     model_variant: ModelVariant = "auto"
     model_id: str | None = None
     embedding_dim: int = 512
+    index_dtype: IndexDtype = "f32"
     audio_batch_size: int | None = None
 
     max_region_s: float = 25.0
@@ -128,6 +132,14 @@ class AppConfig:
                 f"Unsupported embedding_dim {self.embedding_dim}; "
                 f"expected one of {VALID_MATRYOSHKA_DIMS}"
             )
+
+        norm_index_dtype = str(self.index_dtype).strip().lower()
+        if norm_index_dtype not in VALID_INDEX_DTYPES:
+            raise ValueError(
+                f"Unsupported index_dtype {self.index_dtype!r}; "
+                f"expected one of {VALID_INDEX_DTYPES}"
+            )
+        self.index_dtype = norm_index_dtype  # type: ignore[assignment]
 
         if not (1.0 <= self.max_region_s <= 29.5):
             raise ValueError(
@@ -205,6 +217,8 @@ class AppConfig:
             kwargs["model_id"] = env_model_id
         if env_dim := os.environ.get("FOLEYMATCH_EMBEDDING_DIM"):
             kwargs["embedding_dim"] = int(env_dim)
+        if env_index_dtype := os.environ.get("FOLEYMATCH_INDEX_DTYPE"):
+            kwargs["index_dtype"] = env_index_dtype.strip().lower()
         if env_bs := os.environ.get("FOLEYMATCH_AUDIO_BATCH_SIZE"):
             kwargs["audio_batch_size"] = int(env_bs)
         if env_demos := os.environ.get("FOLEYMATCH_DEMOS_DIR"):

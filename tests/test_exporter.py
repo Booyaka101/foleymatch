@@ -14,14 +14,21 @@ import soundfile as sf
 from foleymatch.cli import _build_config, build_parser, main as cli_main
 from foleymatch.exporter import (
     SpotLayer,
+    align_layer_to_impact,
+    align_layers_to_motion_events,
     build_licenses_ledger,
+    compute_transient_alignment,
+    detect_audio_transient_peak_ms,
+    detect_region_transient_peak_ms,
     export_bundle_zip,
     export_fcpxml,
     export_mixed_stem,
     export_muxed_mp4,
     export_reaper_rpp,
     export_wav_slice,
+    render_mixed_stem_array,
 )
+from foleymatch.motion import detect_video_motion
 from foleymatch.splitter import analyze_audio_file
 from foleymatch.store import FoleyStore
 
@@ -235,11 +242,17 @@ def test_cli_model_variant_auto_and_explicit(tmp_path: Path) -> None:
         assert cfg.model_variant == explicit
         assert cfg.resolved_model_variant == explicit
 
-    # Verify v2 CLI flags (--demos-dir, --similar, --ucs, muxed-mp4).
-    serve_args = parser.parse_args(["serve", "--db", db_arg, "--demos-dir", str(tmp_path)])
-    assert _build_config(serve_args).demos_dir == tmp_path
+    # Verify v2 CLI flags (--demos-dir, --similar, --ucs, --index-dtype, --target-impact-ms, muxed-mp4).
+    serve_args = parser.parse_args(["serve", "--db", db_arg, "--demos-dir", str(tmp_path), "--index-dtype", "i8"])
+    serve_cfg = _build_config(serve_args)
+    assert serve_cfg.demos_dir == tmp_path
+    assert serve_cfg.index_dtype == "i8"
     search_args = parser.parse_args(["search", "--similar", "1", "--ucs", "DOORS", "--db", db_arg])
     assert search_args.similar == 1 and search_args.ucs == "DOORS"
+    export_args = parser.parse_args(
+        ["export", "--region", "1", "--format", "reaper-rpp", "--out", str(tmp_path / "a.rpp"), "--target-impact-ms", "1000"]
+    )
+    assert export_args.target_impact_ms == 1000
 
 
 def _make_short_silent_mp4(path: Path, frames: int = 48, fps: int = 24) -> Path:
@@ -332,6 +345,125 @@ def test_video_linked_rpp_fcpxml_muxed_mp4_and_fades(tmp_path: Path) -> None:
             assert chunks
             audio_arr = np.concatenate(chunks, axis=-1)
             assert float(np.max(np.abs(audio_arr))) > 0.05  # Non-silent AAC mixdown.
+    finally:
+        store.close()
+
+
+def _write_delayed_transient_wav(
+    path: Path,
+    *,
+    duration_s: float = 1.2,
+    transient_s: float = 0.35,
+    sr: int = 48_000,
+) -> Path:
+    """Create a deterministic SFX WAV with low-level room tone and a sharp burst at transient_s."""
+    rng = np.random.default_rng(123)
+    n = int(round(duration_s * sr))
+    sig = (0.008 * rng.standard_normal(n)).astype(np.float32)
+    onset = int(round(transient_s * sr))
+    burst_len = int(round(0.18 * sr))
+    t = np.arange(burst_len, dtype=np.float32) / float(sr)
+    env = np.exp(-t * 28.0)
+    burst = 0.85 * env * (
+        0.6 * np.sin(2.0 * np.pi * 420.0 * t) + 0.4 * rng.standard_normal(burst_len).astype(np.float32)
+    )
+    end = min(n, onset + burst_len)
+    sig[onset:end] += burst[: end - onset]
+    sf.write(str(path), sig[:, None], sr, subtype="PCM_24")
+    return path
+
+
+def test_transient_peak_alignment_matches_visual_impact_frame(tmp_path: Path) -> None:
+    pack_dir = tmp_path / "ImpactPack"
+    pack_dir.mkdir(parents=True)
+    hit_wav = _write_delayed_transient_wav(
+        pack_dir / "IMPT_DelayedSlam_48k.wav",
+        duration_s=1.2,
+        transient_s=0.35,
+        sr=48_000,
+    )
+
+    store = FoleyStore(tmp_path / "align_test.duckdb")
+    try:
+        scan, audio_2d = analyze_audio_file(hit_wav, tmp_path)
+        vecs = np.zeros((len(scan.regions), 512), dtype=np.float32)
+        vecs[:, 0] = 1.0
+        _, rids = store.upsert_file_and_regions(scan, vecs, root_dir=tmp_path)
+        rid = rids[0]
+
+        # 1. Raw transient peak detection on clip with 350 ms pre-roll.
+        raw_peak_ms, conf = detect_audio_transient_peak_ms(audio_2d, 48_000)
+        assert abs(raw_peak_ms - 350.0) <= 20.0, f"Expected transient ~350ms, got {raw_peak_ms}ms"
+        assert conf >= 0.5
+
+        reg_peak_ms, _ = detect_region_transient_peak_ms(store, rid)
+        # Note: analyze_audio_file may trim leading silence if below -42 dBFS; verify relative consistency.
+        assert reg_peak_ms > 100.0
+
+        # 2. Align to visual impact frame 24 at 24 fps (target = 1000 ms).
+        base_layer = SpotLayer(region_id=rid, offset_ms=0, fade_in_ms=5, fade_out_ms=5)
+        align = compute_transient_alignment(store, base_layer, impact_frame=24, fps=24.0)
+        assert align.target_impact_ms == 1000
+        assert align.target_frame == 24
+        assert align.offset_ms == int(round(1000.0 - align.audio_transient_ms))
+        assert align.offset_ms < 950  # Strictly earlier than naive clip-start alignment (1000 ms).
+
+        mix = render_mixed_stem_array(store, [align.layer], total_duration_ms=2000, sample_rate=48_000)
+        mix_peak_ms, _ = detect_audio_transient_peak_ms(mix, 48_000)
+        assert abs(mix_peak_ms - 1000.0) <= 25.0, f"Aligned mix peak landed at {mix_peak_ms}ms vs 1000ms"
+
+        # 3. Early impact edge case: target_ms < audio_transient_ms advances trim_start_ms instead of negative offset.
+        early_target = max(40, int(reg_peak_ms * 0.4))
+        early_align = compute_transient_alignment(store, base_layer, impact_time_ms=early_target)
+        assert early_align.offset_ms == 0
+        assert early_align.trim_start_ms > 0
+        early_mix = render_mixed_stem_array(store, [early_align.layer], total_duration_ms=1200, sample_rate=48_000)
+        early_peak_ms, _ = detect_audio_transient_peak_ms(early_mix, 48_000)
+        assert abs(early_peak_ms - early_target) <= 25.0
+
+        # 4. Pitch-shifted varispeed (+12 semitones = 2x speed halves played transient offset).
+        pitched_layer = SpotLayer(region_id=rid, semitones=12.0)
+        pitched_align = compute_transient_alignment(store, pitched_layer, impact_time_ms=1000)
+        assert abs(pitched_align.audio_transient_ms - (reg_peak_ms / 2.0)) <= 2.0
+        assert pitched_align.offset_ms > align.offset_ms
+
+        # 5. Automatic alignment via SpotLayer.target_impact_ms in REAPER RPP & FCPXML exports.
+        auto_layer = SpotLayer(region_id=rid, target_impact_ms=1000)
+        rpp_path = export_reaper_rpp(store, [auto_layer], tmp_path / "aligned.rpp", fps=24.0)
+        expected_pos = f"POSITION {align.offset_ms / 1000.0:.6f}"
+        assert expected_pos in rpp_path.read_text(encoding="utf-8")
+
+        # 6. End-to-end alignment from detect_video_motion events.
+        silent_mp4 = tmp_path / "impact_ref.mp4"
+        with av.open(str(silent_mp4), mode="w") as container:
+            stream = container.add_stream("libx264", rate=24)
+            stream.width = 160
+            stream.height = 90
+            stream.pix_fmt = "yuv420p"
+            stream.time_base = Fraction(1, 24)
+            for i in range(60):
+                img = np.full((90, 160, 3), 25, dtype=np.uint8)
+                if i >= 24:
+                    # Sharp visual impact onset at frame 24 with smooth exponential fade.
+                    fade = float(np.exp(-(i - 24) * 0.35))
+                    val = int(round(25 + 220 * fade))
+                    if val > 30:
+                        img[25:65, 55:105, :] = val
+                vf = av.VideoFrame.from_ndarray(img, format="rgb24")
+                vf.pts = i
+                for pkt in stream.encode(vf):
+                    container.mux(pkt)
+            for pkt in stream.encode(None):
+                container.mux(pkt)
+        mot = detect_video_motion(silent_mp4)
+        aligned_list = align_layers_to_motion_events(
+            store, [base_layer], mot["events"], fps=mot["fps"], snap_to_frame=True
+        )
+        assert len(aligned_list) == 1
+        assert aligned_list[0].target_frame == 24
+        assert abs(aligned_list[0].target_impact_ms - 1000) <= 50
+        direct_layer = align_layer_to_impact(store, base_layer, impact_time_ms=1000)
+        assert direct_layer.offset_ms == align.offset_ms
     finally:
         store.close()
 
