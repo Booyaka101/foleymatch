@@ -6,10 +6,11 @@ from pathlib import Path
 from typing import Sequence
 
 import numpy as np
+import pytest
 import soundfile as sf
 
-from foleymatch.ranker import HybridRanker, SearchRequest
-from foleymatch.store import FoleyStore
+from foleymatch.ranker import HybridRanker, SearchRequest, normalized_envelope_xcorr
+from foleymatch.store import FoleyStore, IndexQuantizationConfig
 
 
 class _DeterministicTestEmbedder:
@@ -253,3 +254,157 @@ def test_hybrid_ranker_modalities_and_filters(tmp_path: Path) -> None:
             SearchRequest(similar_region_id=seed_hit.region_id, top_k=5)
         )
         assert sim_hits and all(h.region_id != seed_hit.region_id for h in sim_hits)
+
+
+def _write_shaped_wav(path: Path, env_fn, freq_hz: float = 600.0, duration_s: float = 1.0, sr: int = 48_000) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    t = np.linspace(0.0, duration_s, int(sr * duration_s), endpoint=False, dtype=np.float32)
+    env = np.asarray(env_fn(t), dtype=np.float32)
+    sig = (env * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
+    sf.write(str(path), sig[:, None], sr, subtype="PCM_24")
+
+
+def test_envelope_xcorr_reranker_shape_and_lag_fidelity(tmp_path: Path) -> None:
+    # 1. Direct unit tests for ZNCC shape & lag fidelity.
+    t_grid = np.linspace(0.0, 1.0, 40, dtype=np.float64)
+    pulse = np.exp(-((t_grid - 0.30) / 0.06) ** 2) + 0.8 * np.exp(-((t_grid - 0.70) / 0.06) ** 2)
+    shifted = np.exp(-((t_grid - 0.38) / 0.06) ** 2) + 0.8 * np.exp(-((t_grid - 0.78) / 0.06) ** 2)
+    crescendo = np.linspace(0.0, 1.0, 40, dtype=np.float64)
+
+    corr_exact, lag_exact = normalized_envelope_xcorr(pulse, pulse)
+    assert corr_exact > 0.99 and lag_exact == 0
+
+    corr_lag, lag_bins = normalized_envelope_xcorr(pulse, shifted, max_lag_ratio=0.25)
+    assert corr_lag > 0.95 and lag_bins > 0
+
+    corr_mismatch, _ = normalized_envelope_xcorr(pulse, crescendo)
+    assert corr_mismatch < 0.45
+
+    corr_flat, lag_flat = normalized_envelope_xcorr(pulse, np.ones(40))
+    assert corr_flat == 0.0 and lag_flat == 0
+
+    # 2. End-to-end HybridRanker reranking with identical semantic embeddings (same freq = 600 Hz).
+    lib = tmp_path / "env_sfx"
+    # Candidate A: double-pulse envelope matching the video energy curve (with slight lag).
+    _write_shaped_wav(
+        lib / "Foley" / "STEP_DoublePulse_01.wav",
+        lambda t: 0.03 + 0.85 * np.exp(-((t - 0.34) / 0.05) ** 2) + 0.70 * np.exp(-((t - 0.74) / 0.05) ** 2),
+        freq_hz=600.0,
+    )
+    # Candidate B: slow late crescendo mismatched against the double-pulse video curve.
+    _write_shaped_wav(
+        lib / "Foley" / "STEP_LateSwell_02.wav",
+        lambda t: 0.03 + 0.85 * (t**3),
+        freq_hz=600.0,
+    )
+
+    video_energy_curve = [
+        {"time_s": round(float(ts), 4), "energy": round(float(val), 4)}
+        for ts, val in zip(t_grid, pulse, strict=True)
+    ]
+
+    db_path = tmp_path / "env_rank.duckdb"
+    embedder = _DeterministicTestEmbedder()
+    with FoleyStore(db_path) as store:
+        store.index_directory(lib, embedder)
+        ranker = HybridRanker(store, embedder=embedder)
+
+        # Backwards compatible default (no energy_curve -> envelope_score stays 0.0).
+        plain_hits = ranker.search(SearchRequest(text="step", top_k=5))
+        assert len(plain_hits) == 2
+        assert all(h.envelope_score == 0.0 for h in plain_hits)
+
+        # With energy_curve + envelope_weight, matching double-pulse outranks late swell.
+        reranked = ranker.search(
+            SearchRequest(
+                text="step",
+                energy_curve=video_energy_curve,
+                envelope_weight=0.4,
+                target_impact_ms=1000,
+                top_k=5,
+            )
+        )
+        assert len(reranked) == 2
+        assert reranked[0].filename == "STEP_DoublePulse_01.wav"
+        assert reranked[0].envelope_score > 0.85
+        assert reranked[0].envelope_score > reranked[1].envelope_score + 0.35
+        assert reranked[0].transient_peak_ms is not None
+        assert reranked[0].recommended_offset_ms is not None
+        assert reranked[0].recommended_offset_ms < 1000
+
+
+def test_usearch_i8_quantization_and_f32_backwards_compatibility(tmp_path: Path) -> None:
+    lib = tmp_path / "quant_sfx"
+    _write_sine_wav(lib / "Weather" / "RAIN_Quant_01.wav", freq_hz=200.0, duration_s=1.0, sr=48_000)
+    _write_sine_wav(lib / "Foley" / "FEET_Quant_02.wav", freq_hz=600.0, duration_s=1.0, sr=48_000)
+    _write_sine_wav(lib / "Foley" / "DOOR_Quant_03.wav", freq_hz=1600.0, duration_s=1.0, sr=48_000)
+
+    # Create dense pseudo-random deterministic vectors to verify quantized cosine recall and size.
+    rng = np.random.default_rng(99)
+    dense_vecs = rng.standard_normal((3, 512)).astype(np.float32)
+    dense_vecs /= np.linalg.norm(dense_vecs, axis=1, keepdims=True)
+
+    class _DenseEmbedder(_DeterministicTestEmbedder):
+        def embed_audio_samples(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
+            mono = samples.mean(axis=1) if samples.ndim == 2 else samples
+            spec = np.abs(np.fft.rfft(mono[: min(len(mono), 16384)]))
+            freqs = np.fft.rfftfreq(min(len(mono), 16384), d=1.0 / float(sample_rate))
+            dom_hz = float(freqs[int(np.argmax(spec))]) if spec.size else 0.0
+            if dom_hz < 350.0:
+                return dense_vecs[0]
+            if dom_hz < 900.0:
+                return dense_vecs[1]
+            return dense_vecs[2]
+
+    embedder = _DenseEmbedder()
+    db_f32 = tmp_path / "vault_f32.duckdb"
+    db_i8 = tmp_path / "vault_i8.duckdb"
+
+    with FoleyStore(db_f32) as store_f32:
+        assert store_f32.index_dtype == "f32"
+        store_f32.index_directory(lib, embedder)
+        assert store_f32.get_stats()["index_dtype"] == "f32"
+        f32_top = store_f32.search_vector(dense_vecs[1], limit=3)
+
+    qcfg = IndexQuantizationConfig(dtype="i8", connectivity=16, expansion_add=64, expansion_search=32)
+    with FoleyStore(db_i8, quantization=qcfg) as store_i8:
+        assert store_i8.index_dtype == "i8"
+        store_i8.index_directory(lib, embedder)
+        assert store_i8.get_stats()["index_dtype"] == "i8"
+        i8_top = store_i8.search_vector(dense_vecs[1], limit=3)
+        assert i8_top[0][0] == f32_top[0][0]
+        assert i8_top[0][1] > 0.98
+
+        # Stored quantized vector retrieval + Find Similar works cleanly.
+        stored_vec = store_i8.get_region_vector(i8_top[0][0])
+        assert stored_vec is not None and stored_vec.shape == (512,)
+        assert float(np.dot(stored_vec, dense_vecs[1])) > 0.98
+
+    f32_size = db_f32.with_suffix(".usearch").stat().st_size
+    i8_size = db_i8.with_suffix(".usearch").stat().st_size
+    assert i8_size < f32_size
+
+    # Reopen persisted i8 index without explicit dtype arg: auto-detects 'i8'.
+    with FoleyStore(db_i8) as reopened_i8:
+        assert reopened_i8.index_dtype == "i8"
+        res = reopened_i8.search_vector(dense_vecs[2], limit=1)
+        assert res and res[0][1] > 0.98
+
+    # Reopen existing f32 index cleanly (backwards compatibility), then repack in-place to i8.
+    with FoleyStore(db_f32) as reopened_f32:
+        assert reopened_f32.index_dtype == "f32"
+        before_top = reopened_f32.search_vector(dense_vecs[0], limit=1)
+        repack_info = reopened_f32.repack_index("i8", save=True)
+        assert repack_info["previous_dtype"] == "f32"
+        assert repack_info["index_dtype"] == "i8"
+        assert repack_info["vector_count"] == 3
+        assert repack_info["index_bytes"] < f32_size
+        after_top = reopened_f32.search_vector(dense_vecs[0], limit=1)
+        assert after_top[0][0] == before_top[0][0]
+        assert after_top[0][1] > 0.98
+
+    # Validation checks on invalid / conflicting quantization arguments.
+    with pytest.raises(ValueError):
+        IndexQuantizationConfig(dtype="int4")
+    with pytest.raises(ValueError):
+        FoleyStore(tmp_path / "bad.duckdb", dtype="f32", quantization=IndexQuantizationConfig(dtype="i8"))

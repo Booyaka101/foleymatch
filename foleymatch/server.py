@@ -72,6 +72,7 @@ class SpotLayerPayload(BaseModel):
     mute: bool = False
     fade_in_ms: int = Field(default=10, ge=0, le=5000)
     fade_out_ms: int = Field(default=10, ge=0, le=5000)
+    target_impact_ms: int | None = Field(default=None, ge=0)
 
 
 class ExportRequestPayload(BaseModel):
@@ -384,6 +385,7 @@ def create_app(
         cfg.db_path,
         index_path=cfg.resolved_index_path,
         embedding_dim=cfg.embedding_dim,
+        dtype=cfg.index_dtype,
     )
     active_embedder: EmbedderProtocol = embedder or WeMMEmbedder(cfg, lazy=True)
     ranker = HybridRanker(active_store, embedder=active_embedder)
@@ -549,6 +551,8 @@ def create_app(
         end_s: float | None = Form(default=None),
         video_weight: float = Form(default=0.7),
         bm25_weight: float = Form(default=0.25),
+        envelope_weight: float = Form(default=0.0),
+        target_impact_ms: int | None = Form(default=None),
         min_duration_ms: int | None = Form(default=None),
         max_duration_ms: int | None = Form(default=None),
         pack: str | None = Form(default=None),
@@ -593,8 +597,22 @@ def create_app(
 
         clamped_video_w = max(0.0, min(1.0, float(video_weight)))
         clamped_bm25_w = max(0.0, min(1.0, float(bm25_weight)))
+        clamped_env_w = max(0.0, min(1.0, float(envelope_weight)))
         clamped_limit = max(1, min(200, int(limit)))
         text_w = max(0.0, 1.0 - clamped_video_w) if video_path is not None else 1.0
+
+        energy_curve: list[dict[str, Any]] | None = None
+        if video_path is not None and clamped_env_w > 0.0:
+            if resolved_upload_id and resolved_upload_id in motion_cache and start_s is None and end_s is None:
+                energy_curve = motion_cache[resolved_upload_id].get("energy_curve")
+            else:
+                try:
+                    mot = detect_video_motion(video_path, start_s=start_s, end_s=end_s)
+                    energy_curve = mot.get("energy_curve")
+                    if resolved_upload_id and start_s is None and end_s is None:
+                        motion_cache[resolved_upload_id] = mot
+                except Exception:
+                    energy_curve = None
 
         t0 = time.perf_counter()
         try:
@@ -608,6 +626,9 @@ def create_app(
                 video_weight=clamped_video_w,
                 text_weight=text_w,
                 bm25_weight=clamped_bm25_w,
+                energy_curve=energy_curve,
+                envelope_weight=clamped_env_w,
+                target_impact_ms=target_impact_ms,
                 min_duration_ms=min_duration_ms,
                 max_duration_ms=max_duration_ms,
                 pack_filter=pack.strip() if pack and pack.strip() else None,
@@ -690,6 +711,7 @@ def create_app(
                 mute=layer.mute,
                 fade_in_ms=layer.fade_in_ms,
                 fade_out_ms=layer.fade_out_ms,
+                target_impact_ms=layer.target_impact_ms,
             )
             for layer in payload.layers
         ]

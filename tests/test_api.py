@@ -293,6 +293,7 @@ def test_index_stats_ucs_similar_and_search_modalities(api_env: dict[str, Any]) 
     s0 = r0.json()
     assert s0["file_count"] == 0
     assert s0["model"]["embedding_dim"] == 512
+    assert s0["index_dtype"] == "f32"
 
     r_idx = client.post("/api/index", json={"directory": str(api_env["sfx_root"])})
     assert r_idx.status_code == 202
@@ -403,7 +404,27 @@ def test_demos_motion_and_range_streaming(api_env: dict[str, Any]) -> None:
     assert r_mot.status_code == 200
     mot = r_mot.json()
     assert "events" in mot and "energy_curve" in mot
+    assert mot["ego_compensated"] is True
+    assert isinstance(mot["ego_motion"], list)
     assert mot["duration_s"] > 0
+
+    # Video search with motion envelope cross-correlation reranking + target impact alignment
+    r_env_search = client.post(
+        "/api/search",
+        data={
+            "upload_id": upload_id,
+            "text": "gravel",
+            "envelope_weight": "0.3",
+            "target_impact_ms": "1000",
+            "limit": "5",
+        },
+    )
+    assert r_env_search.status_code == 200
+    env_hits = r_env_search.json()["hits"]
+    assert env_hits
+    assert "envelope_score" in env_hits[0]
+    assert env_hits[0]["transient_peak_ms"] is not None
+    assert env_hits[0]["recommended_offset_ms"] is not None
 
     # Video Range streaming (200, 206, 416)
     demo_bytes = api_env["demo_video"].read_bytes()

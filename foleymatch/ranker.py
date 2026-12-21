@@ -5,13 +5,18 @@ from __future__ import annotations
 import inspect
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
 from foleymatch.embedder import (
     DEFAULT_TEXT_QUERY_INSTRUCTION,
     DEFAULT_VIDEO_QUERY_INSTRUCTION,
+)
+from foleymatch.splitter import (
+    compute_audio_rms_envelope,
+    detect_audio_transient_peak_ms,
+    read_audio_file,
 )
 from foleymatch.store import FoleyStore
 
@@ -30,6 +35,10 @@ class SearchRequest:
     text_weight: float = 0.3
     audio_weight: float = 1.0
     bm25_weight: float = 0.25
+    energy_curve: Sequence[dict[str, Any]] | Sequence[float] | None = None
+    envelope_weight: float = 0.25
+    envelope_max_lag_ratio: float = 0.25
+    target_impact_ms: int | None = None
     min_duration_ms: int | None = None
     max_duration_ms: int | None = None
     pack_filter: str | None = None
@@ -64,6 +73,10 @@ class SearchHit:
     score: float = 0.0
     vector_score: float = 0.0
     bm25_score: float = 0.0
+    envelope_score: float = 0.0
+    envelope_lag_ms: int = 0
+    transient_peak_ms: int | None = None
+    recommended_offset_ms: int | None = None
     license_file: str | None = None
     license_id: int | None = None
     ucs_category: str | None = None
@@ -91,6 +104,130 @@ def _normalize_bm25(raw_score: float, k_sat: float = 1.5) -> float:
     if raw_score <= 0.0:
         return 0.0
     return float(raw_score / (raw_score + k_sat))
+
+
+def _resample_1d(arr: np.ndarray, target_len: int) -> np.ndarray:
+    """Linearly resample a 1D float64 array to target_len points."""
+    n = int(arr.shape[0])
+    if n == 0 or target_len <= 0:
+        return np.zeros(max(0, target_len), dtype=np.float64)
+    if n == target_len:
+        return arr.astype(np.float64, copy=False)
+    if n == 1:
+        return np.full(target_len, float(arr[0]), dtype=np.float64)
+    src_x = np.linspace(0.0, 1.0, n, dtype=np.float64)
+    dst_x = np.linspace(0.0, 1.0, target_len, dtype=np.float64)
+    return np.interp(dst_x, src_x, arr.astype(np.float64, copy=False))
+
+
+def _extract_video_energy_curve(
+    energy_curve: Sequence[dict[str, Any]] | Sequence[float] | None,
+) -> tuple[np.ndarray, float]:
+    """Parse detect_video_motion energy_curve dicts or float sequence into (values, duration_ms)."""
+    if energy_curve is None:
+        return np.zeros(0, dtype=np.float64), 0.0
+    items = list(energy_curve)
+    if not items:
+        return np.zeros(0, dtype=np.float64), 0.0
+    if isinstance(items[0], dict):
+        times: list[float] = []
+        vals: list[float] = []
+        for item in items:
+            if not isinstance(item, dict) or "energy" not in item:
+                continue
+            vals.append(float(item["energy"]))
+            if "time_s" in item:
+                times.append(float(item["time_s"]))
+        if not vals:
+            return np.zeros(0, dtype=np.float64), 0.0
+        arr = np.asarray(vals, dtype=np.float64)
+        dur_ms = 0.0
+        if len(times) >= 2:
+            dur_ms = max(0.0, (times[-1] - times[0]) * 1000.0)
+        return arr, dur_ms
+    arr = np.asarray(items, dtype=np.float64).reshape(-1)
+    return arr, 0.0
+
+
+def normalized_envelope_xcorr(
+    video_curve: Sequence[dict[str, Any]] | Sequence[float] | np.ndarray,
+    audio_envelope: Sequence[float] | np.ndarray,
+    *,
+    max_lag_ratio: float = 0.25,
+) -> tuple[float, int]:
+    """Compute normalized zero-mean cross-correlation (ZNCC) between video energy and audio RMS.
+
+    Searches lags in ``[-max_lag, +max_lag]`` to capture shape fidelity under temporal lag.
+    Positive lag indicates the audio RMS peak occurs later than the video energy peak.
+    Returns ``(best_corr, best_lag_bins)`` with ``best_corr`` in ``[-1.0, 1.0]``.
+    """
+    if isinstance(video_curve, np.ndarray):
+        v_raw = video_curve.astype(np.float64).reshape(-1)
+    else:
+        v_raw, _ = _extract_video_energy_curve(video_curve)
+    a_raw = np.asarray(audio_envelope, dtype=np.float64).reshape(-1)
+
+    if v_raw.size < 2 or a_raw.size < 2:
+        return 0.0, 0
+
+    n = max(16, min(128, max(int(v_raw.size), int(a_raw.size))))
+    v = _resample_1d(v_raw, n)
+    a = _resample_1d(a_raw, n)
+
+    if float(np.std(v)) < 1e-8 or float(np.std(a)) < 1e-8:
+        return 0.0, 0
+
+    ratio = min(0.45, max(0.0, float(max_lag_ratio)))
+    max_lag = min(n // 2 - 1, int(round(n * ratio)))
+    min_overlap = max(4, n // 2)
+
+    best_corr = -1.0
+    best_obj = -2.0
+    best_lag = 0
+
+    for lag in range(-max_lag, max_lag + 1):
+        if lag >= 0:
+            v_seg = v[: n - lag]
+            a_seg = a[lag:]
+        else:
+            v_seg = v[-lag:]
+            a_seg = a[: n + lag]
+        if v_seg.size < min_overlap:
+            continue
+
+        v0 = v_seg - float(np.mean(v_seg))
+        a0 = a_seg - float(np.mean(a_seg))
+        denom = float(np.linalg.norm(v0) * np.linalg.norm(a0))
+        if denom < 1e-10:
+            continue
+        corr = float(np.clip(float(np.dot(v0, a0)) / denom, -1.0, 1.0))
+        # Mild zero-lag tie-breaker keeps identical shape at zero shift ahead of shifted copies.
+        lag_penalty = 0.02 * (abs(lag) / max(1, max_lag)) if max_lag > 0 else 0.0
+        obj = corr - lag_penalty
+        if obj > best_obj:
+            best_obj = obj
+            best_corr = corr
+            best_lag = lag
+
+    if best_obj < -1.5:
+        return 0.0, 0
+    return round(float(best_corr), 6), int(best_lag)
+
+
+def _extract_region_rms_envelope(region: dict[str, Any], num_bins: int) -> np.ndarray:
+    """Compute a candidate region's RMS amplitude envelope, falling back to waveform_peaks."""
+    try:
+        audio_2d, sr, _ = read_audio_file(
+            region["file_path"],
+            start_ms=int(region["start_ms"]),
+            end_ms=int(region["end_ms"]),
+        )
+        return compute_audio_rms_envelope(audio_2d, sr, num_bins=num_bins)
+    except Exception:
+        peaks = region.get("waveform_peaks") or []
+        if not peaks:
+            return np.zeros(num_bins, dtype=np.float32)
+        return _resample_1d(np.asarray(peaks, dtype=np.float64), num_bins).astype(np.float32)
 
 
 def _supports_kwarg(fn: Any, kwarg: str) -> bool:
@@ -241,8 +378,13 @@ class HybridRanker:
         regions_by_id = self.store.get_regions(candidate_ids)
 
         bm25_w = min(1.0, max(0.0, float(request.bm25_weight)))
+        env_w = min(1.0, max(0.0, float(request.envelope_weight)))
         use_vector = query_vec is not None
         use_bm25 = bool(text_clean)
+
+        video_curve, video_curve_dur_ms = _extract_video_energy_curve(request.energy_curve)
+        use_envelope = video_curve.size >= 2 and env_w > 0.0
+        env_bins = max(16, min(128, int(video_curve.size))) if use_envelope else 0
 
         hits: list[SearchHit] = []
         for rid, region in regions_by_id.items():
@@ -252,11 +394,31 @@ class HybridRanker:
             b_norm = _normalize_bm25(bm25_raw_scores.get(rid, 0.0))
 
             if use_vector and use_bm25:
-                final_score = (1.0 - bm25_w) * v_score + bm25_w * b_norm
+                base_score = (1.0 - bm25_w) * v_score + bm25_w * b_norm
             elif use_vector:
-                final_score = v_score
+                base_score = v_score
             else:
-                final_score = b_norm
+                base_score = b_norm
+
+            env_score = 0.0
+            env_lag_ms = 0
+            if use_envelope:
+                audio_env = _extract_region_rms_envelope(region, env_bins)
+                corr, lag_bins = normalized_envelope_xcorr(
+                    video_curve,
+                    audio_env,
+                    max_lag_ratio=request.envelope_max_lag_ratio,
+                )
+                env_score = max(0.0, float(corr))
+                ref_dur_ms = (
+                    video_curve_dur_ms
+                    if video_curve_dur_ms > 0.0
+                    else float(max(1, int(region["duration_ms"])))
+                )
+                env_lag_ms = int(round(lag_bins * (ref_dur_ms / max(1, env_bins))))
+                final_score = (1.0 - env_w) * base_score + env_w * env_score
+            else:
+                final_score = base_score
 
             hits.append(
                 SearchHit(
@@ -281,6 +443,8 @@ class HybridRanker:
                     score=round(float(final_score), 6),
                     vector_score=round(float(v_score), 6),
                     bm25_score=round(float(b_norm), 6),
+                    envelope_score=round(float(env_score), 6),
+                    envelope_lag_ms=env_lag_ms,
                     license_file=region["license_path"],
                     license_id=region["license_id"],
                     ucs_category=region.get("ucs_category"),
@@ -293,7 +457,26 @@ class HybridRanker:
         hits.sort(
             key=lambda h: (-h.score, -h.vector_score, -h.bm25_score, h.region_id)
         )
-        return hits[:top_k]
+        top_hits = hits[:top_k]
+
+        if request.target_impact_ms is not None:
+            target_ms = max(0, int(request.target_impact_ms))
+            for hit in top_hits:
+                try:
+                    audio_2d, sr, _ = read_audio_file(
+                        hit.file_path,
+                        start_ms=hit.start_ms,
+                        end_ms=hit.end_ms,
+                    )
+                    peak_ms, _ = detect_audio_transient_peak_ms(audio_2d, sr)
+                    peak_int = int(round(peak_ms))
+                    hit.transient_peak_ms = peak_int
+                    hit.recommended_offset_ms = max(0, target_ms - peak_int)
+                except Exception:
+                    hit.transient_peak_ms = 0
+                    hit.recommended_offset_ms = target_ms
+
+        return top_hits
 
 
 def hybrid_search(
