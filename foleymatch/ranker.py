@@ -169,6 +169,8 @@ def normalized_envelope_xcorr(
 
     if v_raw.size < 2 or a_raw.size < 2:
         return 0.0, 0
+    if not np.all(np.isfinite(v_raw)) or not np.all(np.isfinite(a_raw)):
+        return 0.0, 0
 
     n = max(16, min(128, max(int(v_raw.size), int(a_raw.size))))
     v = _resample_1d(v_raw, n)

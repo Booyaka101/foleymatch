@@ -382,10 +382,22 @@ class FoleyStore:
                 if vec is not None:
                     new_index.add(key, vec)
                     repacked += 1
+            if save:
+                tmp_path = self.index_path.with_name(
+                    f"{self.index_path.name}.repack.{os.getpid()}.tmp"
+                )
+                try:
+                    new_index.save(str(tmp_path))
+                    os.replace(tmp_path, self.index_path)
+                except Exception:
+                    try:
+                        if tmp_path.exists():
+                            tmp_path.unlink()
+                    except OSError:
+                        pass
+                    raise
             self._index = new_index
             self._quantization = target_q
-            if save:
-                self._index.save(str(self.index_path))
             index_bytes = self.index_path.stat().st_size if self.index_path.exists() else 0
             return {
                 "previous_dtype": prev_dtype,
