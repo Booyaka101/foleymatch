@@ -1,0 +1,108 @@
+{
+  "title": "FoleyMatch",
+  "repo_slug": "foleymatch",
+  "category": "OMNIMODAL SFX",
+  "meta_right": "v0.2.0 · PYTHON / CUDA · APACHE-2.0",
+  "tagline": "Local silent-video-to-SFX retrieval and audition workstation on WeMM-Embedding-Omni, DuckDB, and USearch.",
+  "schematic": "media",
+  "status": "ok",
+  "metrics": [
+    ["EMBEDDING", "512d Matryoshka"],
+    ["THROUGHPUT", "18.27 clips/s B=16"],
+    ["VIDEO TOP-1", "5/5 (100%) on 3B"],
+    ["EXPORTS", "6 formats incl. MP4"]
+  ],
+  "buttons": [
+    {"label": "QUICKSTART", "primary": true},
+    {"label": "RELEASE v0.2.0"},
+    {"label": "ARCHITECTURE"}
+  ],
+  "pipeline": [
+    {
+      "title": "Ingest",
+      "lines": ["WAV/FLAC/OGG/AIFF", "bext + iXML + UCS"]
+    },
+    {
+      "title": "Split & MIR",
+      "lines": ["<=25s RMS valleys", "LUFS + waveform peaks"]
+    },
+    {
+      "title": "WeMM Embed",
+      "lines": ["512d bf16 SDPA CUDA", "3B / 0.9B auto VRAM"],
+      "accent": true
+    },
+    {
+      "title": "Hybrid Rank",
+      "lines": ["USearch + BM25 + ZNCC", "Ego-motion ROI hits"]
+    },
+    {
+      "title": "Spot & Export",
+      "lines": ["3-track Web Audio", "MP4 / RPP / FCPXML"]
+    }
+  ],
+  "telemetry_chart": {
+    "subtitle": "RTX 4090 / 500 ESC-50 WAVS / 5 SILENT MP4S",
+    "rows": [
+      {
+        "label": "Silent Video Top-1 (3B)",
+        "pct": 1.0,
+        "value": "5/5 (100%)",
+        "tone": "forest"
+      },
+      {
+        "label": "Text Query Top-1 (3B)",
+        "pct": 1.0,
+        "value": "10/10 (100%)",
+        "tone": "forest"
+      },
+      {
+        "label": "Text Pure Vector P@5",
+        "pct": 0.98,
+        "value": "98.0% (3B)",
+        "tone": "accent"
+      },
+      {
+        "label": "Index Speedup (3B B=16)",
+        "pct": 0.71,
+        "value": "18.27 clips/s (7.08x)",
+        "tone": "neutral"
+      }
+    ]
+  },
+  "demo": {
+    "title": "foleymatch · powershell",
+    "lines": [
+      {
+        "kind": "cmd",
+        "text": "foleymatch index \"D:\\SFX\\Sonniss_GDC_2024\" --model 3b --batch-size 16"
+      },
+      {
+        "kind": "ok",
+        "text": "Indexed incrementally via SHA-256 (auto 3B on >=12 GB VRAM, 512d bf16 SDPA)"
+      },
+      {
+        "kind": "cmd",
+        "text": "foleymatch search --text \"heavy rain pouring on street\" --ucs RAIN --top 10"
+      },
+      {
+        "kind": "cmd",
+        "text": "foleymatch search --video \"scene_04_silent.mp4\" --video-start 0.0 --video-end 3.5"
+      },
+      {
+        "kind": "cmd",
+        "text": "foleymatch search --similar 42 --top 10"
+      },
+      {
+        "kind": "cmd",
+        "text": "foleymatch export --region 42 --format muxed-mp4 --video \"scene_04_silent.mp4\" --out \"out.mp4\""
+      },
+      {
+        "kind": "accent",
+        "text": "Exported muxed-mp4 -> out.mp4  (48kHz stereo 192k AAC + stream-copied video)"
+      }
+    ]
+  },
+  "telemetry": {
+    "github_release": true
+  }
+}
