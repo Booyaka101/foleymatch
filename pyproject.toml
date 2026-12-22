@@ -68,6 +68,7 @@ Homepage = "https://github.com/Booyaka101/foleymatch"
 Repository = "https://github.com/Booyaka101/foleymatch"
 Issues = "https://github.com/Booyaka101/foleymatch/issues"
 Changelog = "https://github.com/Booyaka101/foleymatch/blob/main/CHANGELOG.md"
+Sponsor = "https://github.com/sponsors/Booyaka101"
 
 [project.scripts]
 foleymatch = "foleymatch.cli:main"

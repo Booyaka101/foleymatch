@@ -179,3 +179,7 @@ Test modules:
 - `tests/test_exporter.py`: Lossless 96kHz/24-bit WAV slicing, 48kHz multi-layer mixing with equal-power fades, video-linked REAPER `.rpp` & DaVinci `.fcpxml`, PyAV muxed MP4, and `LICENSES_USED.txt` ZIP bundles.
 - `tests/test_api.py`: FastAPI `TestClient` end-to-end checks for `/api/stats`, `/api/demos`, `/api/video/{id}/motion`, `/api/file/{id}/regions`, `/api/index`, `/api/search` (text/video/audio/similar/UCS), HTTP `206` Range streaming, and all 6 `/api/export` formats.
 - `tests/test_embedder_gpu.py`: Live RTX 4090 CUDA smoke test for `WeMMEmbedder` across text, batched audio, and silent video.
+
+## Support
+
+If FoleyMatch saves time in your sound library workflow, you can support maintenance via [GitHub Sponsors](https://github.com/sponsors/Booyaka101).
