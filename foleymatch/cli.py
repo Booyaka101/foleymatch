@@ -319,7 +319,13 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
 
 def _cmd_repack(args: argparse.Namespace) -> int:
-    cfg = _build_config(args)
+    overrides: dict[str, Any] = {}
+    if getattr(args, "db", None):
+        overrides["db_path"] = Path(args.db)
+    cfg = AppConfig.from_env(**overrides)
+    if not cfg.db_path.is_file():
+        print(f"Error: vault database does not exist: {cfg.db_path}", file=sys.stderr)
+        return 2
     with _open_store(cfg, requested_dtype=None) as store:
         result = store.repack_index(args.dtype, save=True)
     if args.json:
@@ -339,8 +345,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     from foleymatch.server import create_app
 
     cfg = _build_config(args)
-    app = create_app(config=cfg)
-    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
+    with _open_store(cfg, requested_dtype=_requested_index_dtype(args)) as store:
+        app = create_app(config=cfg, store=store)
+        uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
     return 0
 
 

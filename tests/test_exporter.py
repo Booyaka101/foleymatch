@@ -626,7 +626,13 @@ def test_cli_repack_search_envelope_impact_and_dtype_warning(
         store.upsert_file_and_regions(scan, vecs, root_dir=tmp_path)
         store.save()
 
-    # 1. Repack f32 -> i8 via CLI JSON output.
+    # 1. Repack missing vault fails cleanly without creating an empty DB.
+    missing_db = tmp_path / "does_not_exist.duckdb"
+    assert cli_main(["repack", "--db", str(missing_db), "--dtype", "i8"]) == 2
+    assert not missing_db.exists()
+    capsys.readouterr()
+
+    # 2. Repack f32 -> i8 via CLI JSON output.
     rc = cli_main(["repack", "--db", str(db_path), "--dtype", "i8", "--json"])
     assert rc == 0
     repack_out = json.loads(capsys.readouterr().out)

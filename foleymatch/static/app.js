@@ -1302,9 +1302,6 @@
       const offsetBadge = hit.recommended_offset_ms !== undefined && hit.recommended_offset_ms !== null
         ? `<span class="badge badge-sync mono" title="Recommended timeline offset aligned to target impact">off:${Math.round(Number(hit.recommended_offset_ms))}ms</span>`
         : "";
-      const envScoreInline = hasEnvScore
-        ? `<span>env:${Number(hit.envelope_score).toFixed(2)}</span>`
-        : "";
       const isExpanded = state.expandedBwfRegionIds.has(hit.region_id);
 
       card.innerHTML = `
@@ -1329,7 +1326,6 @@
               <span>${(Number(hit.score || 0) * 100).toFixed(1)}%</span>
               <span>vec:${Number(hit.vector_score || 0).toFixed(2)}</span>
               <span>bm25:${Number(hit.bm25_score || 0).toFixed(2)}</span>
-              ${envScoreInline}
             </div>
           </div>
           <div class="hit-wave-wrap" title="Click anywhere on waveform to audition">
@@ -1729,6 +1725,11 @@
       inPitch.addEventListener("input", () => {
         slot.semitones = Number(inPitch.value);
         valPitch.textContent = `${slot.semitones >= 0 ? "+" : ""}${slot.semitones.toFixed(1)} st`;
+        if (slot.target_impact_ms !== null && slot.target_impact_ms !== undefined && slot.hit) {
+          slot.offset_ms = computeTransientAlignedOffsetMs(slot.hit, slot.target_impact_ms, slot.semitones);
+          valOffset.textContent = `${slot.offset_ms} ms`;
+          inOffset.value = String(slot.offset_ms);
+        }
         renderMultiTrackTimeline();
       });
       inPitch.addEventListener("change", () => {
