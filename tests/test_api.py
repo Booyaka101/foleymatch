@@ -15,7 +15,9 @@ import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
 
+import foleymatch
 from foleymatch.config import AppConfig
+from foleymatch.exporter import detect_audio_transient_peak_ms
 from foleymatch.server import create_app
 from foleymatch.store import FoleyStore
 
@@ -279,6 +281,17 @@ def test_static_ui_and_cache_headers(api_env: dict[str, Any]) -> None:
     r_js = client.get("/static/app.js")
     assert r_js.status_code == 200
     assert "no-cache" in r_js.headers.get("cache-control", "")
+    assert "const FPS = 24" not in r_js.text
+    assert "meta.fx_name" in r_js.text
+    assert "state.videoFps" in r_js.text
+    assert "envelope_weight" in r_js.text
+    assert "envelope_score" in r_js.text
+    assert "transient_peak_ms" in r_js.text
+    assert "recommended_offset_ms" in r_js.text
+    assert "target_impact_ms" in r_js.text
+
+    assert 'id="envelope-weight"' in r_root.text
+    assert client.app.version == foleymatch.__version__
 
     r_css = client.get("/static/styles.css")
     assert r_css.status_code == 200
@@ -420,7 +433,10 @@ def test_demos_motion_and_range_streaming(api_env: dict[str, Any]) -> None:
         },
     )
     assert r_env_search.status_code == 200
-    env_hits = r_env_search.json()["hits"]
+    env_body = r_env_search.json()
+    assert env_body["query_summary"]["envelope_weight"] == pytest.approx(0.3)
+    assert env_body["query_summary"]["target_impact_ms"] == 1000
+    env_hits = env_body["hits"]
     assert env_hits
     assert "envelope_score" in env_hits[0]
     assert env_hits[0]["transient_peak_ms"] is not None
@@ -567,3 +583,90 @@ def test_export_all_six_formats_including_muxed_mp4(api_env: dict[str, Any], tmp
         assert v_frames >= 6
         assert a_samples > 0
         assert a_peak > 0.01
+
+
+def test_api_repack_and_mixed_stem_fps_parity(api_env: dict[str, Any], tmp_path: Path) -> None:
+    client: TestClient = api_env["client"]
+    client.post("/api/index", json={"directory": str(api_env["sfx_root"])})
+    assert _wait_for_index(client)["status"] == "completed"
+
+    # Reject invalid dtype and verify f32 -> i8 -> f32 repack reporting byte sizes.
+    assert client.post("/api/index/repack", json={"dtype": "int4"}).status_code == 422
+
+    r_i8 = client.post("/api/index/repack", json={"dtype": "i8"})
+    assert r_i8.status_code == 200
+    body_i8 = r_i8.json()
+    assert body_i8["previous_dtype"] == "f32"
+    assert body_i8["index_dtype"] == "i8"
+    assert body_i8["vector_count"] >= 3
+    assert body_i8["index_bytes"] < body_i8["previous_index_bytes"]
+    assert client.get("/api/stats").json()["index_dtype"] == "i8"
+
+    r_f32 = client.post("/api/index/repack", json={"dtype": "f32"})
+    assert r_f32.status_code == 200
+    assert r_f32.json()["index_dtype"] == "f32"
+
+    # Verify mixed-stem and muxed-mp4 snap target_impact_ms identically via payload.fps.
+    webm_path = tmp_path / "api_clip_30.webm"
+    with av.open(str(webm_path), mode="w", format="webm") as c:
+        st = c.add_stream("libvpx-vp9", rate=30)
+        st.width = 160
+        st.height = 90
+        st.pix_fmt = "yuv420p"
+        for i in range(60):
+            img = np.full((90, 160, 3), 20 if i != 30 else 235, dtype=np.uint8)
+            vf = av.VideoFrame.from_ndarray(img, format="rgb24")
+            for p in st.encode(vf):
+                c.mux(p)
+        for p in st.encode(None):
+            c.mux(p)
+
+    r_up = client.post(
+        "/api/video/upload",
+        files={"video": ("api_clip_30.webm", webm_path.read_bytes(), "video/webm")},
+    )
+    assert r_up.status_code == 200
+    upload_id = r_up.json()["upload_id"]
+    mot = client.post(f"/api/video/{upload_id}/motion").json()
+    assert abs(mot["fps"] - 30.0) < 0.05
+
+    hits = client.post("/api/search", data={"text": "gravel"}).json()["hits"]
+    layer = {"region_id": hits[0]["region_id"], "target_impact_ms": 1012}
+
+    r_mix = client.post(
+        "/api/export",
+        json={
+            "format": "mixed-stem",
+            "project_name": "parity",
+            "total_duration_ms": 2000,
+            "fps": mot["fps"],
+            "layers": [layer],
+        },
+    )
+    assert r_mix.status_code == 200
+    mix_arr, mix_sr = sf.read(io.BytesIO(r_mix.content), always_2d=True)
+
+    r_mp4 = client.post(
+        "/api/export",
+        json={
+            "format": "muxed-mp4",
+            "project_name": "parity",
+            "total_duration_ms": 2000,
+            "fps": mot["fps"],
+            "upload_id": upload_id,
+            "layers": [layer],
+        },
+    )
+    assert r_mp4.status_code == 200
+    mp4_path = tmp_path / "parity.mp4"
+    mp4_path.write_bytes(r_mp4.content)
+    with av.open(str(mp4_path)) as c:
+        vs = c.streams.video[0]
+        dur_s = float(vs.duration * vs.time_base)
+        assert abs(dur_s - 2.0) <= (1.5 / 30.0)
+        a_chunks = [f.to_ndarray() for f in c.decode(audio=0)]
+        aac_arr = np.concatenate(a_chunks, axis=-1).T
+
+    peak_mix, _ = detect_audio_transient_peak_ms(mix_arr, mix_sr)
+    peak_mp4, _ = detect_audio_transient_peak_ms(aac_arr, 48_000)
+    assert abs(peak_mix - peak_mp4) <= 5.0

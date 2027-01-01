@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="#quickstart"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg" /><img alt="Quickstart" src=".github/assets/btn-1-light.svg" height="34" /></picture></a>&nbsp;&nbsp;<a href="https://github.com/Booyaka101/foleymatch/releases/tag/v0.2.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" /><img alt="Release v0.2.0" src=".github/assets/btn-2-light.svg" height="34" /></picture></a>&nbsp;&nbsp;<a href="#pipeline"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" /><img alt="Architecture" src=".github/assets/btn-3-light.svg" height="34" /></picture></a>
+  <a href="#quickstart"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg" /><img alt="Quickstart" src=".github/assets/btn-1-light.svg" height="34" /></picture></a>&nbsp;&nbsp;<a href="https://github.com/Booyaka101/foleymatch/releases/tag/v0.3.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" /><img alt="Release v0.3.0" src=".github/assets/btn-2-light.svg" height="34" /></picture></a>&nbsp;&nbsp;<a href="#pipeline"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" /><img alt="Architecture" src=".github/assets/btn-3-light.svg" height="34" /></picture></a>
 </p>
 
 <p align="center">
@@ -108,9 +108,9 @@ Open `http://127.0.0.1:8765` in Chromium, Edge, or Firefox:
 - **BWF (`bext`), `iXML`, `LIST-INFO` & UCS v8.2.1 Metadata**: Streaming pure-Python RIFF and 64-bit RF64 (`ds64`) parser extracts embedded Soundminer/BaseHead/Sonniss metadata (`CATID`, `FXName`, `Description`, `Keywords`, `Designer`, `Library`) and maps 55+ official UCS v8.2.1 category prefixes (`iXML > bext > LIST-INFO > UCS filename`) directly into DuckDB BM25 search and UI filter chips.
 - **Deterministic Multi-Variation Splitting**: Automatically splits long SFX files (> 25s) along silence/RMS valleys into timestamped regions (<= 25s to stay safely within WeMM's 30s Whisper feature window), falling back to 25s chunks with 2s overlap for continuous ambiences. Extracts MIR metadata (duration, sample rate, channels, bit depth, peak dBFS, K-weighted LUFS, spectral centroid, transient density, and 120-point canvas waveform peaks).
 - **Ego-Motion-Compensated ROI Event Slicing & Transient-Peak Frame Alignment**: Fast deterministic PyAV + NumPy + SciPy detector estimates and subtracts global camera translation via regularized 2D phase correlation before foreground energy extraction (preventing false triggers from panning or handheld jitter), extracts localized spatial ROI event slices (`slice_roi_events`), and aligns matched SFX clips directly by their audio peak transient onset (spectral flux + attack envelope peak) onto the visual motion-impulse peak frame (`align_layer_to_impact`, `SpotLayer.target_impact_ms`).
-- **Envelope Cross-Correlation Reranker & Optional USearch `i8` Quantization**: Blends normalized zero-mean cross-correlation (ZNCC with lag search) between a video event's `energy_curve` and candidate SFX RMS envelopes into `HybridRanker`, and supports optional USearch `i8` / `f16` scalar quantization (`IndexQuantizationConfig`, `--index-dtype i8`, `FOLEYMATCH_INDEX_DTYPE=i8`, and in-place `repack_index`) with full backwards compatibility for existing `f32` indexes.
-- **Pro Offline Dark-Mode Studio UI**: Zero external CDN dependencies. Includes a **Demo Clips** quick-load strip, silent video A-B loop player with 24fps frame step, clickable Canvas waveforms, one-click **Find Similar** (<5 ms stored-vector audio-to-audio), **Sibling-Take Stepper** (`< Take i/N >`), expandable **BWF/iXML Metadata Inspector**, **UCS Category Filter Chips**, and an interactive **3-Slot Multi-Track Draggable Timeline** (drag clips to offset, drag edges to trim, per-slot fade-in/fade-out ms, mute/solo, live output meter).
-- **Playable Video & Pro DAW/NLE Export**: Exports **Spotted MP4** (zero-loss video packet stream-copy + 48kHz stereo 192k AAC mixed foley via PyAV), lossless native-rate WAV slices, 48kHz stereo 24-bit mixed stems with equal-power fades, video-linked REAPER `.rpp` projects (Reference Video on Track 1 + `FADEIN`/`FADEOUT` audio items), DaVinci Resolve FCPXML v1.10 timelines with video spine + attached audio lanes, and `.zip` bundles containing `LICENSES_USED.txt`.
+- **Envelope Cross-Correlation Reranker & Optional USearch `i8` Quantization**: Blends normalized zero-mean cross-correlation (ZNCC with lag search) between a video event's `energy_curve` and cached 64-bin DuckDB RMS envelopes into `HybridRanker` (falling back to audio decode for legacy vaults), and supports optional USearch `i8` / `f16` scalar quantization (`IndexQuantizationConfig`, `--index-dtype i8`, `FOLEYMATCH_INDEX_DTYPE=i8`, `foleymatch repack --dtype i8`, and `POST /api/index/repack`) with full backwards compatibility for existing `f32` indexes.
+- **Pro Offline Dark-Mode Studio UI**: Zero external CDN dependencies. Includes a **Demo Clips** quick-load strip, silent video A-B loop player with dynamic video FPS frame step, **Env** ZNCC sync weight slider, result card `env`/`pk`/`off` sync badges, clickable Canvas waveforms, one-click **Find Similar** (<5 ms stored-vector audio-to-audio), **Sibling-Take Stepper** (`< Take i/N >`), expandable **BWF/iXML Metadata Inspector**, **UCS Category Filter Chips**, and an interactive **3-Slot Multi-Track Draggable Timeline** (transient-locked Auto-Spot/Snap, drag clips to offset, drag edges to trim, per-slot fade-in/fade-out ms, mute/solo, live output meter).
+- **Playable Video & Pro DAW/NLE Export**: Exports **Spotted MP4** (zero-loss video packet stream-copy for MP4-compatible codecs, PTS-rescaled H.264 transcode for WebM/VP9/etc., + 48kHz stereo 192k AAC mixed foley via PyAV), lossless native-rate WAV slices, 48kHz stereo 24-bit mixed stems with equal-power fades and frame-snapped `target_impact_ms`, video-linked REAPER `.rpp` projects (Reference Video on Track 1 + `FADEIN`/`FADEOUT` audio items), DaVinci Resolve FCPXML v1.10 timelines with video spine + attached audio lanes, and `.zip` bundles containing `LICENSES_USED.txt`.
 
 > [!NOTE]
 > **Sonniss & Commercial SFX Non-Training Compliance**: FoleyMatch strictly performs **local read-only retrieval indexing** over your sound libraries. It never trains, fine-tunes, distills, or uploads your audio files, nor does it generate synthetic audio derived from your library. All embeddings stay local in your DuckDB/USearch vault. During folder indexing, FoleyMatch walks up parent directories to discover the nearest `LICENSE*`, `EULA*`, or `README*` file for each pack and links it to every indexed region, compiling `LICENSES_USED.txt` automatically inside `bundle-zip` exports.
@@ -129,7 +129,7 @@ Soundminer/REAPER-style transport and spotting controls built into the offline s
 | --- | --- |
 | <kbd>Space</kbd> | Play / Pause Video + Web Audio Rack |
 | <kbd>I</kbd> / <kbd>O</kbd> | Set A-B Loop In / Out at Playhead |
-| <kbd>Left</kbd> / <kbd>Right</kbd> | Frame Step -1f / +1f (24fps) |
+| <kbd>Left</kbd> / <kbd>Right</kbd> | Frame Step -1f / +1f (video FPS) |
 | <kbd>Up</kbd> / <kbd>Down</kbd> | Navigate Results + Auto-Audition |
 | <kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> | Spot Selected Result to Slot 1, 2, or 3 |
 | <kbd>S</kbd> | Spot Selected Result to Next Slot |
@@ -173,7 +173,7 @@ Measured via `scripts/bench_real_corpus.py` on Windows 11 + NVIDIA RTX 4090 (24 
 ## Reference
 
 <details>
-<summary><strong>CLI Workflow (index, search, export, serve)</strong></summary>
+<summary><strong>CLI Workflow (index, search, export, repack, serve)</strong></summary>
 
 ### 1. Index an SFX Library
 
@@ -193,11 +193,14 @@ Re-running `foleymatch index` on the same directory incrementally skips unchange
 # Text query with optional UCS category filter
 foleymatch search --text "heavy rain pouring on street" --ucs RAIN --top 10
 
-# Silent video scene query with A-B time window
-foleymatch search --video "D:\Cuts\scene_04_silent.mp4" --video-start 0.0 --video-end 3.5 --top 10
+# Silent video scene query with A-B window, RMS envelope ZNCC reranking, and impact alignment
+foleymatch search --video "D:\Cuts\scene_04_silent.webm" --video-start 0.0 --video-end 3.5 --envelope-weight 0.35 --target-impact-ms 1200 --top 10
 
 # Instant (<5 ms) audio-to-audio Find Similar using stored USearch vector
 foleymatch search --similar 42 --top 10
+
+# Convert an existing f32 vault index to i8 or f16 quantization in place
+foleymatch repack --dtype i8 --json
 ```
 
 ### 3. Export via CLI
@@ -234,7 +237,7 @@ foleymatch/
   ranker.py      HybridRanker fusing video/text/audio/similar vectors + BM25 + UCS/pack filters
   exporter.py    Muxed MP4, lossless WAV slice, 48kHz mixdown w/ fades, REAPER .rpp, FCPXML, ZIP
   server.py      FastAPI app factory, HTTP 206 Range streaming, motion/demos/regions/export API
-  cli.py         CLI entry point (index, search, export, serve)
+  cli.py         CLI entry point (index, search, export, repack, serve)
   static/        Zero-CDN offline studio UI (index.html, styles.css, app.js)
 scripts/
   setup_windows.ps1     Automated Windows 11 .venv + CUDA PyTorch setup script
@@ -261,6 +264,7 @@ launch_demo.bat         Double-click Windows launcher preloaded with demo_worksp
 | `GET` | `/api/file/{file_id}/regions` | Returns all chronological regions for a multi-variation file (sibling-take stepper) |
 | `POST` | `/api/index` | Starts background batched incremental folder indexing (`{"directory": "..."}`) |
 | `GET` | `/api/index/status` | Polls active/latest indexing job progress |
+| `POST` | `/api/index/repack` | Repacks persisted USearch index to `f32`, `f16`, or `i8` (`{"dtype": "i8"}`) |
 | `POST` | `/api/search` | Multimodal hybrid search (text, video/`upload_id`, ref audio, `similar_region_id`, `ucs_category`, filters) |
 | `GET` | `/api/video/{upload_id}` | Streams uploaded/demo reference video with HTTP `200`/`206` Range support |
 | `GET` | `/api/region/{region_id}/audio` | Streams cached region WAV with HTTP `200`/`206` Range support |

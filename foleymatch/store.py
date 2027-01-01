@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import threading
@@ -32,6 +33,8 @@ from foleymatch.splitter import (
 
 DEFAULT_EMBEDDING_DIM: int = 512
 DEFAULT_INDEX_DTYPE: str = "f32"
+
+logger = logging.getLogger(__name__)
 
 _SCALAR_KIND_TO_DTYPE: dict[ScalarKind, str] = {
     ScalarKind.F32: "f32",
@@ -138,7 +141,8 @@ CREATE TABLE IF NOT EXISTS regions (
     lufs_approx DOUBLE NOT NULL,
     spectral_centroid_hz DOUBLE NOT NULL,
     transient_density DOUBLE NOT NULL,
-    waveform_peaks VARCHAR NOT NULL
+    waveform_peaks VARCHAR NOT NULL,
+    rms_envelope VARCHAR
 );
 
 CREATE TABLE IF NOT EXISTS skipped_files (
@@ -161,6 +165,18 @@ def _l2_normalize_vector(vec: np.ndarray, expected_dim: int) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.float32)
 
 
+def _parse_json_float_list(raw: str | None) -> list[float]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [float(v) for v in parsed]
+    except (json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return []
+
+
 def _row_to_region_dict(row: tuple[Any, ...]) -> dict[str, Any]:
     """Convert a joined region+file+license SQL row into the standard public dict."""
     (
@@ -179,6 +195,7 @@ def _row_to_region_dict(row: tuple[Any, ...]) -> dict[str, Any]:
         spectral_centroid_hz,
         transient_density,
         waveform_peaks_json,
+        rms_envelope_json,
         file_path,
         filename,
         pack,
@@ -216,7 +233,8 @@ def _row_to_region_dict(row: tuple[Any, ...]) -> dict[str, Any]:
         "lufs_approx": float(lufs_approx),
         "spectral_centroid_hz": float(spectral_centroid_hz),
         "transient_density": float(transient_density),
-        "waveform_peaks": json.loads(waveform_peaks_json) if waveform_peaks_json else [],
+        "waveform_peaks": _parse_json_float_list(waveform_peaks_json),
+        "rms_envelope": _parse_json_float_list(rms_envelope_json),
         "ucs_tokens": json.loads(ucs_tokens_json) if ucs_tokens_json else [],
         "ucs_category": str(ucs_category) if ucs_category else None,
         "cat_id": str(cat_id) if cat_id else None,
@@ -244,6 +262,7 @@ SELECT
     r.spectral_centroid_hz,
     r.transient_density,
     r.waveform_peaks,
+    r.rms_envelope,
     f.file_path,
     f.filename,
     f.pack,
@@ -299,10 +318,11 @@ class FoleyStore:
 
         self._conn = duckdb.connect(str(self.db_path))
         self._conn.execute(_SCHEMA_SQL)
-        # Idempotent v2 schema migrations for pre-existing vaults.
+        # Idempotent schema migrations for pre-existing vaults.
         self._conn.execute("ALTER TABLE files ADD COLUMN IF NOT EXISTS ucs_category VARCHAR")
         self._conn.execute("ALTER TABLE files ADD COLUMN IF NOT EXISTS cat_id VARCHAR")
         self._conn.execute("ALTER TABLE files ADD COLUMN IF NOT EXISTS bwf_meta VARCHAR")
+        self._conn.execute("ALTER TABLE regions ADD COLUMN IF NOT EXISTS rms_envelope VARCHAR")
 
         has_existing_index = self.index_path.exists() and self.index_path.stat().st_size > 0
         persisted_dtype = _detect_persisted_index_dtype(self.index_path) if has_existing_index else None
@@ -325,8 +345,19 @@ class FoleyStore:
                     expansion_add=self._quantization.expansion_add,
                     expansion_search=self._quantization.expansion_search,
                 )
-            if auto_repack and explicit_quant and requested_q.dtype != self._quantization.dtype:
-                self.repack_index(requested_q, save=True)
+            if explicit_quant and requested_q.dtype != self._quantization.dtype:
+                if auto_repack:
+                    self.repack_index(requested_q, save=True)
+                else:
+                    logger.warning(
+                        "Existing USearch index %s uses dtype=%r; requested dtype=%r was not applied. "
+                        "Use repack_index(%r, save=True) or 'foleymatch repack --dtype %s' to convert it.",
+                        self.index_path,
+                        self._quantization.dtype,
+                        requested_q.dtype,
+                        requested_q.dtype,
+                        requested_q.dtype,
+                    )
 
         # Cached in-memory BM25 structures, rebuilt lazily after mutations.
         self._bm25_dirty = True
@@ -374,6 +405,7 @@ class FoleyStore:
         )
         with self._lock:
             prev_dtype = self._quantization.dtype
+            prev_bytes = self.index_path.stat().st_size if self.index_path.exists() else 0
             new_index = self._build_index(target_q)
             keys = [int(k) for k in self._index.keys]
             repacked = 0
@@ -403,6 +435,7 @@ class FoleyStore:
                 "previous_dtype": prev_dtype,
                 "index_dtype": self._quantization.dtype,
                 "vector_count": repacked,
+                "previous_index_bytes": int(prev_bytes),
                 "index_bytes": int(index_bytes),
             }
 
@@ -623,9 +656,9 @@ class FoleyStore:
                         region_id, file_id, region_index, start_ms, end_ms,
                         duration_ms, sample_rate, channels, subtype, bit_depth,
                         peak_dbfs, lufs_approx, spectral_centroid_hz,
-                        transient_density, waveform_peaks
+                        transient_density, waveform_peaks, rms_envelope
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         rid,
@@ -643,6 +676,7 @@ class FoleyStore:
                         region.spectral_centroid_hz,
                         region.transient_density,
                         json.dumps(region.waveform_peaks),
+                        json.dumps(region.rms_envelope) if region.rms_envelope else None,
                     ],
                 )
                 self._index.add(rid, norm_vectors[idx])
@@ -1105,9 +1139,13 @@ def _flush_pending_batch(
                 summary["processed"] += 1
             pending.clear()
             return
-        except Exception:
+        except Exception as exc:
             # Fall back to isolated per-file embedding so one failing clip cannot taint others.
-            pass
+            logger.warning(
+                "Batch audio embedding failed for %d file(s) (%s); falling back to per-file embedding.",
+                len(pending),
+                exc,
+            )
 
     for scan, clips in pending:
         try:

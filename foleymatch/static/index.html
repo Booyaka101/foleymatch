@@ -61,6 +61,12 @@
           <span id="bm25-weight-val" class="mono">25%</span>
         </div>
 
+        <div class="control-chip" title="Blend weight for video-to-audio RMS envelope ZNCC sync reranking">
+          <label for="envelope-weight">Env</label>
+          <input id="envelope-weight" type="range" min="0" max="100" value="0" />
+          <span id="envelope-weight-val" class="mono">0%</span>
+        </div>
+
         <div class="control-chip duration-chip" title="Filter regions by duration in seconds">
           <label>Dur(s)</label>
           <input id="min-dur-s" type="number" min="0" max="60" step="0.1" placeholder="Min" aria-label="Minimum duration seconds" />
@@ -281,7 +287,7 @@
         <div class="shortcut-grid mono">
           <div class="sc-row"><span class="sc-keys"><kbd>Space</kbd></span><span>Play / Pause Video + Web Audio Rack</span></div>
           <div class="sc-row"><span class="sc-keys"><kbd>I</kbd> / <kbd>O</kbd></span><span>Set A-B Loop In / Out at Playhead</span></div>
-          <div class="sc-row"><span class="sc-keys"><kbd>Left</kbd> / <kbd>Right</kbd></span><span>Frame Step -1f / +1f (24fps)</span></div>
+          <div class="sc-row"><span class="sc-keys"><kbd>Left</kbd> / <kbd>Right</kbd></span><span>Frame Step -1f / +1f (video FPS)</span></div>
           <div class="sc-row"><span class="sc-keys"><kbd>Up</kbd> / <kbd>Down</kbd></span><span>Navigate Results + Auto-Audition</span></div>
           <div class="sc-row"><span class="sc-keys"><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></span><span>Spot Selected Result to Slot 1, 2, or 3</span></div>
           <div class="sc-row"><span class="sc-keys"><kbd>S</kbd></span><span>Spot Selected Result to Next Slot</span></div>

@@ -22,6 +22,7 @@ SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
 DEFAULT_MAX_REGION_MS: int = 25_000
 DEFAULT_OVERLAP_MS: int = 2_000
 DEFAULT_WAVEFORM_POINTS: int = 120
+DEFAULT_RMS_ENVELOPE_BINS: int = 64
 
 _SUBTYPE_BIT_DEPTH: dict[str, int] = {
     "PCM_S8": 8,
@@ -64,6 +65,7 @@ class RegionMetadata:
     spectral_centroid_hz: float
     transient_density: float
     waveform_peaks: list[float] = field(default_factory=list)
+    rms_envelope: list[float] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -574,6 +576,7 @@ def compute_region_mir(
     end_ms: int,
     subtype: str,
     waveform_points: int = DEFAULT_WAVEFORM_POINTS,
+    rms_envelope_bins: int = DEFAULT_RMS_ENVELOPE_BINS,
 ) -> RegionMetadata:
     """Compute deterministic MIR features and peak envelope for an audio region."""
     channels = int(audio_2d.shape[1]) if audio_2d.ndim == 2 else 1
@@ -586,6 +589,8 @@ def compute_region_mir(
     centroid_hz = round(_compute_spectral_centroid(mono, sample_rate), 2)
     transient_density = round(_compute_transient_density(mono, sample_rate), 3)
     peaks = _compute_waveform_peaks(mono, waveform_points)
+    rms_arr = compute_audio_rms_envelope(mono, sample_rate, num_bins=rms_envelope_bins)
+    rms_env = [round(float(v), 6) for v in rms_arr.tolist()]
 
     return RegionMetadata(
         start_ms=int(start_ms),
@@ -600,6 +605,7 @@ def compute_region_mir(
         spectral_centroid_hz=centroid_hz,
         transient_density=transient_density,
         waveform_peaks=peaks,
+        rms_envelope=rms_env,
     )
 
 

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import math
 from pathlib import Path
 from typing import Sequence
 
+import duckdb
 import numpy as np
 import pytest
 import soundfile as sf
 
+import foleymatch.ranker as ranker_mod
 from foleymatch.ranker import HybridRanker, SearchRequest, normalized_envelope_xcorr
 from foleymatch.splitter import compute_audio_rms_envelope, detect_audio_transient_peak_ms
 from foleymatch.store import FoleyStore, IndexQuantizationConfig
@@ -400,6 +404,7 @@ def test_usearch_i8_quantization_and_f32_backwards_compatibility(tmp_path: Path)
         assert repack_info["previous_dtype"] == "f32"
         assert repack_info["index_dtype"] == "i8"
         assert repack_info["vector_count"] == 3
+        assert repack_info["previous_index_bytes"] == f32_size
         assert repack_info["index_bytes"] < f32_size
         after_top = reopened_f32.search_vector(dense_vecs[0], limit=1)
         assert after_top[0][0] == before_top[0][0]
@@ -476,3 +481,138 @@ def test_silent_audio_reranker_empty_i8_reload_and_repack_rollback(tmp_path: Pat
         assert st_rb.search_vector(vec, limit=1)[0][0] == 1
         st_rb.index_path = orig_path
         assert orig_path.read_bytes() == orig_bytes
+
+
+def test_duckdb_rms_envelope_cache_legacy_fallback_and_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    lib = tmp_path / "cache_sfx"
+    _write_shaped_wav(
+        lib / "Foley" / "STEP_Cached_01.wav",
+        lambda t: 0.04 + 0.85 * np.exp(-((t - 0.30) / 0.05) ** 2),
+        freq_hz=600.0,
+    )
+    _write_shaped_wav(
+        lib / "Foley" / "STEP_Slow_02.wav",
+        lambda t: 0.04 + 0.85 * (t**3),
+        freq_hz=600.0,
+    )
+
+    t_grid = np.linspace(0.0, 1.0, 40, dtype=np.float64)
+    pulse = np.exp(-((t_grid - 0.30) / 0.05) ** 2)
+    curve = [{"time_s": float(ts), "energy": float(v)} for ts, v in zip(t_grid, pulse, strict=True)]
+
+    db_path = tmp_path / "cached_env.duckdb"
+    embedder = _DeterministicTestEmbedder()
+    with FoleyStore(db_path) as store:
+        store.index_directory(lib, embedder)
+        region_rows = store._conn.execute("SELECT region_id, rms_envelope FROM regions").fetchall()
+        assert len(region_rows) == 2
+        for _rid, raw_env in region_rows:
+            parsed = json.loads(raw_env)
+            assert isinstance(parsed, list) and len(parsed) == 64
+
+        # Envelope reranking must read cached DuckDB envelopes without hitting disk.
+        def _forbid_read(*_args, **_kwargs):
+            raise AssertionError("read_audio_file should not be called when rms_envelope is cached")
+
+        monkeypatch.setattr(ranker_mod, "read_audio_file", _forbid_read)
+        ranker = HybridRanker(store, embedder=embedder)
+        hits = ranker.search(
+            SearchRequest(
+                text="step",
+                energy_curve=curve,
+                envelope_weight=0.5,
+                top_k=5,
+            )
+        )
+        assert hits[0].filename == "STEP_Cached_01.wav"
+        assert hits[0].envelope_score > 0.85
+
+    # Legacy DB without rms_envelope column migrates idempotently and falls back to read_audio_file.
+    legacy_db = tmp_path / "legacy.duckdb"
+    conn = duckdb.connect(str(legacy_db))
+    conn.execute(
+        """
+        CREATE TABLE licenses (
+            license_id INTEGER PRIMARY KEY, license_path VARCHAR UNIQUE NOT NULL,
+            pack_root VARCHAR NOT NULL, sha256 VARCHAR NOT NULL, license_text VARCHAR NOT NULL
+        );
+        CREATE TABLE files (
+            file_id INTEGER PRIMARY KEY, file_path VARCHAR UNIQUE NOT NULL,
+            filename VARCHAR NOT NULL, pack VARCHAR NOT NULL, root_dir VARCHAR NOT NULL,
+            sha256 VARCHAR NOT NULL, file_size BIGINT NOT NULL, mtime_ns BIGINT NOT NULL,
+            sample_rate INTEGER NOT NULL, channels INTEGER NOT NULL, subtype VARCHAR NOT NULL,
+            bit_depth INTEGER, duration_ms INTEGER NOT NULL, ucs_tokens VARCHAR NOT NULL,
+            license_id INTEGER, indexed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE regions (
+            region_id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, region_index INTEGER NOT NULL,
+            start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
+            sample_rate INTEGER NOT NULL, channels INTEGER NOT NULL, subtype VARCHAR NOT NULL,
+            bit_depth INTEGER, peak_dbfs DOUBLE NOT NULL, lufs_approx DOUBLE NOT NULL,
+            spectral_centroid_hz DOUBLE NOT NULL, transient_density DOUBLE NOT NULL,
+            waveform_peaks VARCHAR NOT NULL
+        );
+        """
+    )
+    wav_path = lib / "Foley" / "STEP_Cached_01.wav"
+    conn.execute(
+        """
+        INSERT INTO files (file_id, file_path, filename, pack, root_dir, sha256, file_size,
+                           mtime_ns, sample_rate, channels, subtype, bit_depth, duration_ms, ucs_tokens)
+        VALUES (1, ?, 'STEP_Cached_01.wav', 'Foley', ?, 'abc', 100, 1, 48000, 1, 'PCM_24', 24, 1000, '["step"]')
+        """,
+        [str(wav_path.resolve()), str(lib.resolve())],
+    )
+    conn.execute(
+        """
+        INSERT INTO regions (region_id, file_id, region_index, start_ms, end_ms, duration_ms,
+                             sample_rate, channels, subtype, bit_depth, peak_dbfs, lufs_approx,
+                             spectral_centroid_hz, transient_density, waveform_peaks)
+        VALUES (1, 1, 0, 0, 1000, 1000, 48000, 1, 'PCM_24', 24, -1.0, -12.0, 600.0, 1.0, '[]')
+        """
+    )
+    conn.close()
+
+    monkeypatch.undo()
+    read_calls = 0
+    real_read = ranker_mod.read_audio_file
+
+    def _counting_read(*args, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(ranker_mod, "read_audio_file", _counting_read)
+    with FoleyStore(legacy_db) as legacy_store:
+        vec = np.zeros(512, dtype=np.float32)
+        vec[2] = 1.0
+        legacy_store._index.add(1, vec)
+        reg = legacy_store.get_region(1)
+        assert reg is not None and reg["rms_envelope"] == []
+        legacy_hits = HybridRanker(legacy_store, embedder=embedder).search(
+            SearchRequest(text="step", energy_curve=curve, envelope_weight=0.5, top_k=5)
+        )
+        assert legacy_hits and legacy_hits[0].envelope_score > 0.85
+        assert read_calls == 1
+
+    # Explicit dtype mismatch warning on existing vault (without auto_repack).
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="foleymatch.store"), FoleyStore(db_path, dtype="i8") as mismatch_store:
+        assert mismatch_store.index_dtype == "f32"
+    assert any("dtype='f32'" in rec.message and "dtype='i8'" in rec.message for rec in caplog.records)
+
+    # Batch embedding fallback logs a warning instead of failing silently.
+    class _FailingBatchEmbedder(_DeterministicTestEmbedder):
+        def embed_audio_batch(self, clips, sample_rates, *, batch_size=None, instruction=None):
+            raise RuntimeError("simulated batch OOM")
+
+    db_fb = tmp_path / "fallback.duckdb"
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="foleymatch.store"), FoleyStore(db_fb) as fb_store:
+        summary = fb_store.index_directory(lib, _FailingBatchEmbedder(), batch_size=4)
+        assert summary["indexed"] == 2
+    assert any("Batch audio embedding failed" in rec.message for rec in caplog.records)

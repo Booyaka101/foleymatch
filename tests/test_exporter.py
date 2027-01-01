@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import xml.etree.ElementTree as ET
 import zipfile
 from fractions import Fraction
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import av
 import numpy as np
+import pytest
 import soundfile as sf
 
 from foleymatch.cli import _build_config, build_parser, main as cli_main
@@ -466,5 +468,223 @@ def test_transient_peak_alignment_matches_visual_impact_frame(tmp_path: Path) ->
         assert direct_layer.offset_ms == align.offset_ms
     finally:
         store.close()
+
+
+def _make_vp9_webm(
+    path: Path,
+    *,
+    fps: Fraction = Fraction(30, 1),
+    frames: int = 60,
+    flash_frame: int | None = 36,
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with av.open(str(path), mode="w", format="webm") as container:
+        stream = container.add_stream("libvpx-vp9", rate=fps)
+        stream.width = 160
+        stream.height = 90
+        stream.pix_fmt = "yuv420p"
+        for i in range(frames):
+            img = np.full((90, 160, 3), 24, dtype=np.uint8)
+            if flash_frame is not None and i >= flash_frame:
+                fade = float(np.exp(-(i - flash_frame) * 0.4))
+                val = round(24 + 225 * fade)
+                if val > 30:
+                    img[20:70, 50:110, :] = val
+            vf = av.VideoFrame.from_ndarray(img, format="rgb24")
+            for pkt in stream.encode(vf):
+                container.mux(pkt)
+        for pkt in stream.encode(None):
+            container.mux(pkt)
+    return path
+
+
+def _probe_stream_duration_s(path: Path) -> tuple[float, int, str]:
+    with av.open(str(path)) as container:
+        vs = next(s for s in container.streams if s.type == "video")
+        codec = str(vs.codec_context.name or "")
+        dur = (
+            float(vs.duration * vs.time_base)
+            if (vs.duration is not None and vs.time_base is not None)
+            else float(container.duration) / float(av.time_base)
+        )
+        count = sum(1 for _ in container.decode(vs))
+        return dur, count, codec
+
+
+@pytest.mark.parametrize(
+    ("fps", "frames"),
+    [
+        (Fraction(30, 1), 60),
+        (Fraction(30000, 1001), 60),
+        (Fraction(60, 1), 60),
+    ],
+)
+def test_export_muxed_mp4_webm_pts_rescaling_duration(
+    tmp_path: Path,
+    fps: Fraction,
+    frames: int,
+) -> None:
+    store, rids = _setup_indexed_store(tmp_path)
+    try:
+        webm_path = _make_vp9_webm(
+            tmp_path / f"clip_{fps.numerator}_{fps.denominator}.webm",
+            fps=fps,
+            frames=frames,
+            flash_frame=None,
+        )
+        expected_dur_s = float(frames / fps)
+        out_mp4 = export_muxed_mp4(
+            store,
+            [SpotLayer(region_id=rids[0], offset_ms=0)],
+            webm_path,
+            tmp_path / f"out_{fps.numerator}_{fps.denominator}.mp4",
+        )
+        dur_s, out_frames, codec = _probe_stream_duration_s(out_mp4)
+        assert codec == "h264"
+        assert out_frames == frames
+        frame_tol_s = (1.5 / float(fps))
+        assert abs(dur_s - expected_dur_s) <= frame_tol_s, (
+            f"Expected duration ~{expected_dur_s:.3f}s ({frames}f @ {fps}), got {dur_s:.3f}s"
+        )
+    finally:
+        store.close()
+
+
+def test_mixed_stem_and_muxed_mp4_fps_snap_parity(tmp_path: Path) -> None:
+    pack_dir = tmp_path / "SnapPack"
+    pack_dir.mkdir(parents=True)
+    wav_path = _write_delayed_transient_wav(
+        pack_dir / "IMPT_Snap_48k.wav",
+        duration_s=1.0,
+        transient_s=0.30,
+        sr=48_000,
+    )
+    webm_path = _make_vp9_webm(tmp_path / "snap_30.webm", fps=Fraction(30, 1), frames=60, flash_frame=36)
+
+    with FoleyStore(tmp_path / "snap.duckdb") as store:
+        scan, _ = analyze_audio_file(wav_path, tmp_path)
+        vec = np.zeros((len(scan.regions), 512), dtype=np.float32)
+        vec[:, 0] = 1.0
+        _, rids = store.upsert_file_and_regions(scan, vec, root_dir=tmp_path)
+
+        # Off-grid target_impact_ms (1012ms) snaps identically to frame 30 (1000ms) at 30fps.
+        layer = SpotLayer(region_id=rids[0], target_impact_ms=1012)
+        mix_30 = render_mixed_stem_array(store, [layer], total_duration_ms=2000, sample_rate=48_000, fps=30.0)
+        mix_unsnapped = render_mixed_stem_array(store, [layer], total_duration_ms=2000, sample_rate=48_000)
+
+        peak_30, _ = detect_audio_transient_peak_ms(mix_30, 48_000)
+        peak_unsnapped, _ = detect_audio_transient_peak_ms(mix_unsnapped, 48_000)
+        assert abs(peak_30 - 1000.0) <= 20.0
+        assert peak_unsnapped >= peak_30
+
+        mp4_path = export_muxed_mp4(store, [layer], webm_path, tmp_path / "snap_out.mp4", total_duration_ms=2000)
+        with av.open(str(mp4_path)) as c:
+            a_stream = next(s for s in c.streams if s.type == "audio")
+            chunks = [f.to_ndarray() for f in c.decode(a_stream)]
+            aac_arr = np.concatenate(chunks, axis=-1).T
+        peak_mp4, _ = detect_audio_transient_peak_ms(aac_arr, 48_000)
+        assert abs(peak_mp4 - peak_30) <= 5.0
+
+
+def test_cli_repack_search_envelope_impact_and_dtype_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import foleymatch.cli as cli_mod
+
+    pack_dir = tmp_path / "CliPack"
+    pack_dir.mkdir(parents=True)
+    hit_wav = _write_delayed_transient_wav(
+        pack_dir / "STEP_CliImpact_48k.wav",
+        duration_s=1.2,
+        transient_s=0.35,
+        sr=48_000,
+    )
+    webm_path = _make_vp9_webm(tmp_path / "clip_30.webm", fps=Fraction(30, 1), frames=60, flash_frame=36)
+    db_path = tmp_path / "cli_vault.duckdb"
+
+    rng = np.random.default_rng(7)
+    unit = rng.standard_normal(512).astype(np.float32)
+    unit /= np.linalg.norm(unit)
+
+    class _StubWeMM:
+        def __init__(self, cfg, lazy=True):
+            self.config = cfg
+
+        def embed_video_file(self, path, **_kwargs):
+            return unit
+
+        def embed_text(self, texts, **_kwargs):
+            return np.stack([unit for _ in texts], axis=0)
+
+    monkeypatch.setattr(cli_mod, "WeMMEmbedder", _StubWeMM)
+
+    with FoleyStore(db_path, dtype="f32") as store:
+        scan, _ = analyze_audio_file(hit_wav, tmp_path)
+        vecs = np.stack([unit for _ in scan.regions], axis=0)
+        store.upsert_file_and_regions(scan, vecs, root_dir=tmp_path)
+        store.save()
+
+    # 1. Repack missing vault fails cleanly without creating an empty DB.
+    missing_db = tmp_path / "does_not_exist.duckdb"
+    assert cli_main(["repack", "--db", str(missing_db), "--dtype", "i8"]) == 2
+    assert not missing_db.exists()
+    capsys.readouterr()
+
+    # 2. Repack f32 -> i8 via CLI JSON output.
+    rc = cli_main(["repack", "--db", str(db_path), "--dtype", "i8", "--json"])
+    assert rc == 0
+    repack_out = json.loads(capsys.readouterr().out)
+    assert repack_out["previous_dtype"] == "f32"
+    assert repack_out["index_dtype"] == "i8"
+    assert repack_out["vector_count"] >= 1
+    assert repack_out["index_bytes"] < repack_out["previous_index_bytes"]
+
+    # 2. Search with --video, --envelope-weight, --target-impact-ms, and mismatched --index-dtype warning.
+    rc = cli_main(
+        [
+            "search",
+            "--db",
+            str(db_path),
+            "--video",
+            str(webm_path),
+            "--envelope-weight",
+            "0.35",
+            "--target-impact-ms",
+            "1200",
+            "--index-dtype",
+            "f32",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "foleymatch repack" in captured.err
+    hits = json.loads(captured.out)
+    assert len(hits) == 1
+    assert "envelope_score" in hits[0]
+    assert hits[0]["transient_peak_ms"] is not None
+    assert hits[0]["recommended_offset_ms"] is not None
+    assert hits[0]["recommended_offset_ms"] == max(0, 1200 - hits[0]["transient_peak_ms"])
+
+    # 3. Text output mode prints env= and offset= when requested, and clamps offset >= 0.
+    rc = cli_main(
+        [
+            "search",
+            "--db",
+            str(db_path),
+            "--video",
+            str(webm_path),
+            "--envelope-weight",
+            "0.35",
+            "--target-impact-ms",
+            "10",
+        ]
+    )
+    assert rc == 0
+    text_out = capsys.readouterr().out
+    assert "env=" in text_out
+    assert "offset=0ms" in text_out
 
 

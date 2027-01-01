@@ -26,6 +26,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
+from foleymatch import __version__
 from foleymatch.config import AppConfig
 from foleymatch.embedder import EmbedderProtocol, WeMMEmbedder
 from foleymatch.exporter import (
@@ -59,6 +60,10 @@ VIDEO_MIME_BY_EXT: dict[str, str] = {
 
 class IndexRequestPayload(BaseModel):
     directory: str = Field(..., min_length=1)
+
+
+class RepackRequestPayload(BaseModel):
+    dtype: Literal["f32", "f16", "i8"]
 
 
 class SpotLayerPayload(BaseModel):
@@ -401,7 +406,7 @@ def create_app(
 
     app = FastAPI(
         title="FoleyMatch Studio API",
-        version="2.0.0",
+        version=__version__,
         description="Local video-to-SFX omnimodal retrieval and audition workstation",
     )
     app.state.config = cfg
@@ -539,6 +544,20 @@ def create_app(
     def api_index_status() -> dict[str, Any]:
         return job_tracker.snapshot()
 
+    @app.post("/api/index/repack")
+    def api_repack_index(payload: RepackRequestPayload) -> dict[str, Any]:
+        if job_tracker.snapshot()["status"] == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot repack index while an indexing job is running",
+            )
+        try:
+            return active_store.repack_index(payload.dtype, save=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Repack failed: {exc}") from exc
+
     # Hybrid Multimodal Search (+ Find Similar + UCS Filter)
     @app.post("/api/search")
     def api_search(
@@ -663,6 +682,8 @@ def create_app(
                 "end_s": end_s,
                 "video_weight": clamped_video_w,
                 "bm25_weight": clamped_bm25_w,
+                "envelope_weight": clamped_env_w,
+                "target_impact_ms": target_impact_ms,
             },
             "elapsed_ms": elapsed_ms,
             "hits": serialized_hits,
@@ -741,6 +762,7 @@ def create_app(
                     out_path,
                     total_duration_ms=payload.total_duration_ms,
                     sample_rate=48000,
+                    fps=payload.fps,
                 )
                 media_type = "audio/wav"
 
