@@ -227,7 +227,7 @@ html, body {
 }
 
 .duration-chip input[type="number"] {
-  width: 40px;
+  width: 56px;
   height: 20px;
   padding: 0 4px;
   background: var(--bg-surface);
@@ -866,7 +866,8 @@ html, body {
   gap: 3px;
 }
 
-.hit-actions .btn-spot {
+.hit-actions .btn-spot,
+.hit-actions .btn-info {
   grid-column: span 2;
 }
 
