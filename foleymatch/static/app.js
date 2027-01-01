@@ -2,8 +2,6 @@
 (() => {
   "use strict";
 
-  const FPS = 24;
-
   // Application State
   const state = {
     stats: null,
@@ -13,6 +11,7 @@
     videoObjectUrl: null,
     uploadId: null,
     videoDuration: 0,
+    videoFps: 24,
     abIn: 0,
     abOut: 0,
     loopEnabled: true,
@@ -64,6 +63,7 @@
       trim_end_ms: 0,
       fade_in_ms: 10,
       fade_out_ms: 10,
+      target_impact_ms: null,
       mute: false,
       solo: false,
     };
@@ -82,6 +82,8 @@
     videoWeightVal: document.getElementById("video-weight-val"),
     bm25Weight: document.getElementById("bm25-weight"),
     bm25WeightVal: document.getElementById("bm25-weight-val"),
+    envelopeWeight: document.getElementById("envelope-weight"),
+    envelopeWeightVal: document.getElementById("envelope-weight-val"),
     minDurS: document.getElementById("min-dur-s"),
     maxDurS: document.getElementById("max-dur-s"),
     packFilter: document.getElementById("pack-filter"),
@@ -189,6 +191,27 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function getVideoFps() {
+    const fps = Number(state.videoFps);
+    return Number.isFinite(fps) && fps > 0 ? fps : 24;
+  }
+
+  function formatFps(fps) {
+    return Number(fps.toFixed(3));
+  }
+
+  function computeTransientAlignedOffsetMs(hit, targetImpactMs, semitones = 0) {
+    const target = Math.max(0, Math.round(Number(targetImpactMs) || 0));
+    if (hit && hit.transient_peak_ms !== null && hit.transient_peak_ms !== undefined) {
+      const playedPeak = Number(hit.transient_peak_ms) / semitonesToRate(semitones);
+      return Math.max(0, Math.round(target - playedPeak));
+    }
+    if (hit && hit.recommended_offset_ms !== null && hit.recommended_offset_ms !== undefined) {
+      return Math.max(0, Math.round(Number(hit.recommended_offset_ms)));
+    }
+    return target;
   }
 
   function getTimelineDurationMs() {
@@ -666,6 +689,7 @@
       state.videoFile = null;
       state.activeDemoFilename = filename;
       state.uploadId = data.upload_id;
+      state.videoFps = 24;
       state.motionEvents = [];
       state.motionCurve = [];
       renderDemoStrip();
@@ -681,8 +705,8 @@
       el.btnMatchVideo.disabled = false;
       el.btnAutoSpot.disabled = false;
 
-      // Kick off motion detection and video scene match in parallel
-      fetchVideoMotion(data.upload_id);
+      // Detect motion first so videoFps, energy_curve, and target_impact_ms are warm for search.
+      await fetchVideoMotion(data.upload_id);
       await executeSearch({ includeVideo: true });
     } catch (err) {
       showToast(`Demo load failed: ${err.message}`, true);
@@ -697,8 +721,13 @@
       if (!res.ok) return;
       const data = await res.json();
       if (state.uploadId !== uploadId) return;
+      const detectedFps = Number(data.fps);
+      if (Number.isFinite(detectedFps) && detectedFps > 0) {
+        state.videoFps = detectedFps;
+      }
       state.motionEvents = Array.isArray(data.events) ? data.events : [];
       state.motionCurve = Array.isArray(data.energy_curve) ? data.energy_curve : [];
+      updateVideoTimelineUI();
       renderMotionOverlay();
     } catch (_) {}
   }
@@ -869,6 +898,7 @@
     state.videoFile = file;
     state.activeDemoFilename = null;
     state.uploadId = null;
+    state.videoFps = 24;
     state.motionEvents = [];
     state.motionCurve = [];
     renderDemoStrip();
@@ -914,6 +944,7 @@
     state.activeDemoFilename = null;
     state.uploadId = null;
     state.videoDuration = 0;
+    state.videoFps = 24;
     state.abIn = 0;
     state.abOut = 0;
     state.motionEvents = [];
@@ -939,11 +970,12 @@
   function updateVideoTimelineUI() {
     const dur = state.videoDuration || 0;
     const cur = el.videoEl.currentTime || 0;
-    const frame = Math.floor(cur * FPS);
+    const fps = getVideoFps();
+    const frame = Math.floor(cur * fps);
 
     el.abInReadout.textContent = `${state.abIn.toFixed(3)}s`;
     el.abOutReadout.textContent = `${state.abOut.toFixed(3)}s`;
-    el.videoTimecode.textContent = `${formatTimecode(cur)} / ${formatTimecode(dur)} | F:${String(frame).padStart(3, "0")}`;
+    el.videoTimecode.textContent = `${formatTimecode(cur)} / ${formatTimecode(dur)} | F:${String(frame).padStart(3, "0")} | ${formatFps(fps)}fps`;
 
     if (dur <= 0) {
       el.abSelection.style.left = "0%";
@@ -1112,6 +1144,10 @@
       }
       fd.append("video_weight", (Number(el.videoWeight.value) / 100).toFixed(2));
       fd.append("bm25_weight", (Number(el.bm25Weight.value) / 100).toFixed(2));
+      fd.append("envelope_weight", (Number(el.envelopeWeight.value) / 100).toFixed(2));
+      if (hasVideo && state.motionEvents.length > 0) {
+        fd.append("target_impact_ms", String(findStrongestImpactMs(true)));
+      }
     }
 
     if (el.minDurS.value !== "") {
@@ -1174,6 +1210,9 @@
       state.hits[hitIdx] = {
         ...hit,
         ...nextReg,
+        envelope_score: 0,
+        transient_peak_ms: null,
+        recommended_offset_ms: null,
         sibling_count: siblings.length,
         _takeIndex: nextPos + 1,
       };
@@ -1189,7 +1228,7 @@
     const fields = [
       ["CATID", hit.cat_id || meta.cat_id || "-"],
       ["UCS Category", hit.ucs_category || meta.ucs_category || "-"],
-      ["FXName", meta.fxname || meta.title || hit.filename],
+      ["FXName", meta.fx_name || meta.fxname || meta.title || hit.filename],
       ["Designer", meta.designer || meta.originator || "-"],
       ["Library", meta.library || hit.pack || "-"],
       ["Loudness", `${Number(hit.lufs_approx ?? 0).toFixed(1)} LUFS / ${Number(hit.peak_dbfs ?? 0).toFixed(1)} dBFS`],
@@ -1253,6 +1292,19 @@
                <button type="button" class="btn-take-next">&gt;</button>
              </span>`
           : "";
+      const hasEnvScore = hit.envelope_score !== undefined && hit.envelope_score !== null && Number(hit.envelope_score) > 0;
+      const envBadge = hasEnvScore
+        ? `<span class="badge badge-env mono" title="RMS envelope ZNCC score">env:${Number(hit.envelope_score).toFixed(2)}</span>`
+        : "";
+      const peakBadge = hit.transient_peak_ms !== undefined && hit.transient_peak_ms !== null
+        ? `<span class="badge badge-sync mono" title="Detected audio transient peak onset">pk:${Math.round(Number(hit.transient_peak_ms))}ms</span>`
+        : "";
+      const offsetBadge = hit.recommended_offset_ms !== undefined && hit.recommended_offset_ms !== null
+        ? `<span class="badge badge-sync mono" title="Recommended timeline offset aligned to target impact">off:${Math.round(Number(hit.recommended_offset_ms))}ms</span>`
+        : "";
+      const envScoreInline = hasEnvScore
+        ? `<span>env:${Number(hit.envelope_score).toFixed(2)}</span>`
+        : "";
       const isExpanded = state.expandedBwfRegionIds.has(hit.region_id);
 
       card.innerHTML = `
@@ -1267,6 +1319,9 @@
               ${ucsBadge}
               <span class="badge badge-tech mono">${srKhz} / ${bitStr} / ${chStr} / ${formatDuration(hit.duration_ms)}</span>
               ${licBadge}
+              ${envBadge}
+              ${peakBadge}
+              ${offsetBadge}
               ${takeStepperHtml}
             </div>
             <div class="score-row mono">
@@ -1274,6 +1329,7 @@
               <span>${(Number(hit.score || 0) * 100).toFixed(1)}%</span>
               <span>vec:${Number(hit.vector_score || 0).toFixed(2)}</span>
               <span>bm25:${Number(hit.bm25_score || 0).toFixed(2)}</span>
+              ${envScoreInline}
             </div>
           </div>
           <div class="hit-wave-wrap" title="Click anywhere on waveform to audition">
@@ -1431,12 +1487,14 @@
           const dxMs = Math.round((dxPx / Math.max(1, trackRect.width)) * totalMs);
           if (mode === "move") {
             slot.offset_ms = Math.max(0, Math.min(totalMs - 50, initOffset + dxMs));
+            slot.target_impact_ms = null;
           } else if (mode === "trim-l") {
             const deltaSrc = Math.round(dxMs * rate);
             const nextTrimS = Math.max(0, Math.min(initTrimE - 50, initTrimS + deltaSrc));
             const appliedSrc = nextTrimS - initTrimS;
             slot.trim_start_ms = nextTrimS;
             slot.offset_ms = Math.max(0, initOffset + Math.round(appliedSrc / rate));
+            slot.target_impact_ms = null;
           } else if (mode === "trim-r") {
             const deltaSrc = Math.round(dxMs * rate);
             slot.trim_end_ms = Math.max(initTrimS + 50, Math.min(durMs, initTrimE + deltaSrc));
@@ -1479,7 +1537,7 @@
   }
 
   // 3-Slot Rack Spotting & Controls
-  function spotHitToRack(hit, explicitSlotIndex = null, explicitOffsetMs = null) {
+  function spotHitToRack(hit, explicitSlotIndex = null, explicitOffsetMs = null, targetImpactMs = null) {
     let targetIdx = explicitSlotIndex;
     if (targetIdx === null || targetIdx < 0 || targetIdx > 2) {
       targetIdx = state.slots.findIndex((s) => s.hit === null);
@@ -1494,13 +1552,17 @@
     slot.trim_end_ms = Math.max(50, Math.round(hit.duration_ms || 1000));
     slot.fade_in_ms = 10;
     slot.fade_out_ms = 10;
+    slot.target_impact_ms = targetImpactMs !== null && targetImpactMs !== undefined
+      ? Math.max(0, Math.round(Number(targetImpactMs)))
+      : null;
     slot.mute = false;
     slot.solo = false;
 
     renderRackSlots();
     renderMultiTrackTimeline();
     loadRegionAudioBuffer(hit.region_id).catch(() => {});
-    showToast(`Spotted "${hit.filename}" to Slot ${targetIdx + 1} @ ${slot.offset_ms} ms.`);
+    const lockNote = slot.target_impact_ms !== null ? ` (hit @ ${slot.target_impact_ms} ms)` : "";
+    showToast(`Spotted "${hit.filename}" to Slot ${targetIdx + 1} @ ${slot.offset_ms} ms${lockNote}.`);
   }
 
   function renderRackSlots() {
@@ -1529,7 +1591,7 @@
             }
           </div>
           <div class="slot-ms-btns">
-            <button type="button" class="btn-ms btn-snap" title="Snap slot offset to nearest visual motion hit" ${disabledAttr}>Snap</button>
+            <button type="button" class="btn-ms btn-snap ${slot.target_impact_ms !== null ? "active-lock" : ""}" title="${slot.target_impact_ms !== null ? `Transient-locked to impact @ ${slot.target_impact_ms} ms (click to re-snap)` : "Snap slot transient onset to nearest visual motion hit"}" ${disabledAttr}>Snap</button>
             <button type="button" class="btn-ms btn-mute ${slot.mute ? "active-mute" : ""}" title="Mute Slot" ${disabledAttr}>M</button>
             <button type="button" class="btn-ms btn-solo ${slot.solo ? "active-solo" : ""}" title="Solo Slot" ${disabledAttr}>S</button>
             <button type="button" class="btn-ms btn-clear" title="Clear Slot" ${disabledAttr}>x</button>
@@ -1614,10 +1676,15 @@
           showToast("No motion hits detected on video yet.", true);
           return;
         }
-        slot.offset_ms = findNearestImpactMs(slot.offset_ms);
+        const anchorMs = slot.target_impact_ms !== null && slot.target_impact_ms !== undefined
+          ? slot.target_impact_ms
+          : slot.offset_ms;
+        const peakMs = findNearestImpactMs(anchorMs);
+        slot.target_impact_ms = peakMs;
+        slot.offset_ms = computeTransientAlignedOffsetMs(slot.hit, peakMs, slot.semitones);
         renderRackSlots();
         renderMultiTrackTimeline();
-        showToast(`Snapped Slot ${slot.index + 1} to motion hit @ ${slot.offset_ms} ms.`);
+        showToast(`Snapped Slot ${slot.index + 1} transient to hit @ ${peakMs} ms (offset ${slot.offset_ms} ms).`);
       });
 
       btnMute.addEventListener("click", () => {
@@ -1645,6 +1712,7 @@
 
       inOffset.addEventListener("input", () => {
         slot.offset_ms = Number(inOffset.value);
+        slot.target_impact_ms = null;
         valOffset.textContent = `${slot.offset_ms} ms`;
         renderMultiTrackTimeline();
       });
@@ -1685,6 +1753,9 @@
           s = Math.max(0, e - 40);
           inTrimStart.value = String(s);
         }
+        if (s !== slot.trim_start_ms) {
+          slot.target_impact_ms = null;
+        }
         slot.trim_start_ms = s;
         slot.trim_end_ms = e;
         valTrim.textContent = `${s}-${e}`;
@@ -1710,6 +1781,9 @@
         trim_end_ms: s.trim_end_ms || s.hit.duration_ms,
         fade_in_ms: s.fade_in_ms,
         fade_out_ms: s.fade_out_ms,
+        ...(s.target_impact_ms !== null && s.target_impact_ms !== undefined
+          ? { target_impact_ms: Math.max(0, Math.round(Number(s.target_impact_ms))) }
+          : {}),
       }));
 
     if (activeLayers.length === 0) {
@@ -1729,7 +1803,7 @@
       format,
       project_name: baseName,
       total_duration_ms: state.videoDuration > 0 ? Math.round(state.videoDuration * 1000) : null,
-      fps: FPS,
+      fps: getVideoFps(),
       upload_id: state.uploadId,
       layers: activeLayers,
     };
@@ -1785,6 +1859,9 @@
     el.bm25Weight.addEventListener("input", () => {
       el.bm25WeightVal.textContent = `${el.bm25Weight.value}%`;
     });
+    el.envelopeWeight.addEventListener("input", () => {
+      el.envelopeWeightVal.textContent = `${el.envelopeWeight.value}%`;
+    });
 
     el.searchForm.addEventListener("submit", (e) => {
       e.preventDefault();
@@ -1800,7 +1877,8 @@
       }
       const chosen = state.hits[Math.max(0, state.selectedHitIndex)] || state.hits[0];
       const peakMs = findStrongestImpactMs(true);
-      spotHitToRack(chosen, null, peakMs);
+      const alignedOffset = computeTransientAlignedOffsetMs(chosen, peakMs, 0);
+      spotHitToRack(chosen, null, alignedOffset, peakMs);
     });
 
     el.similarModePill.addEventListener("click", () => {
@@ -1885,7 +1963,7 @@
       el.videoEl.pause();
       stopRackAudio();
       el.btnPlayPause.textContent = "Play";
-      el.videoEl.currentTime = Math.max(0, Math.min(state.videoDuration, el.videoEl.currentTime + deltaFrames / FPS));
+      el.videoEl.currentTime = Math.max(0, Math.min(state.videoDuration, el.videoEl.currentTime + deltaFrames / getVideoFps()));
       updateVideoTimelineUI();
     };
     el.btnFrameBack.addEventListener("click", () => stepFrame(-1));

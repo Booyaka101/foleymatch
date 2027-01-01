@@ -350,6 +350,25 @@ def _apply_peak_limiter(stereo: np.ndarray, ceiling_dbfs: float = -0.3) -> np.nd
     return limited.astype(np.float32, copy=False)
 
 
+def _fps_to_rational_rate(fps: float) -> Fraction:
+    """Convert a float FPS into a standard rational frame rate (preserving NTSC rates)."""
+    val = float(fps) if fps and float(fps) > 0 else 24.0
+    if abs(val - 23.976) < 0.01:
+        return Fraction(24000, 1001)
+    if abs(val - 29.97) < 0.01:
+        return Fraction(30000, 1001)
+    if abs(val - 59.94) < 0.01:
+        return Fraction(60000, 1001)
+    return Fraction(val).limit_denominator(1001)
+
+
+def _video_stream_rate(in_v: Any, fallback_fps: float) -> Fraction:
+    raw_rate = getattr(in_v, "average_rate", None) or getattr(in_v, "guessed_rate", None)
+    if raw_rate is not None and 0 < float(raw_rate) <= 240.0:
+        return Fraction(raw_rate).limit_denominator(100_000)
+    return _fps_to_rational_rate(fallback_fps)
+
+
 def render_mixed_stem_array(
     store: FoleyStore,
     layers: Sequence[SpotLayer],
@@ -357,9 +376,10 @@ def render_mixed_stem_array(
     total_duration_ms: int | None = None,
     sample_rate: int = 48_000,
     clamp_to_duration: bool = False,
+    fps: float | None = None,
 ) -> np.ndarray:
     """Render multi-layer spotted SFX mixdown into a peak-limited float32 stereo array."""
-    resolved_layers = _resolve_spot_layers(store, layers)
+    resolved_layers = _resolve_spot_layers(store, layers, fps=fps)
     target_sr = int(sample_rate)
     rendered: list[tuple[int, np.ndarray]] = []
     target_frames = (
@@ -448,6 +468,7 @@ def export_mixed_stem(
     *,
     total_duration_ms: int | None = None,
     sample_rate: int = 48_000,
+    fps: float | None = None,
 ) -> Path:
     """Render multi-layer spotted SFX mixdown to 48kHz stereo 24-bit WAV with peak limiting."""
     mix = render_mixed_stem_array(
@@ -455,6 +476,7 @@ def export_mixed_stem(
         layers,
         total_duration_ms=total_duration_ms,
         sample_rate=sample_rate,
+        fps=fps,
     )
     dest = Path(out_path).resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -505,11 +527,14 @@ def export_muxed_mp4(
             if can_stream_copy:
                 out_v = out_c.add_stream_from_template(in_v)
             else:
-                rate = Fraction(float(vid_info["fps"])).limit_denominator(1001)
+                rate = _video_stream_rate(in_v, float(vid_info["fps"]))
                 out_v = out_c.add_stream("libx264", rate=rate)
                 out_v.width = int(in_v.width or vid_info["width"])
                 out_v.height = int(in_v.height or vid_info["height"])
                 out_v.pix_fmt = "yuv420p"
+                out_tb = Fraction(rate.denominator, rate.numerator)
+                out_v.time_base = out_tb
+                out_v.codec_context.time_base = out_tb
 
             out_a = out_c.add_stream("aac", rate=target_sr, layout="stereo")
             out_a.bit_rate = int(audio_bitrate)
@@ -522,13 +547,28 @@ def export_muxed_mp4(
                     pkt.stream = out_v
                     out_c.mux(pkt)
             else:
-                for frame in in_c.decode(in_v):
+                # Rescale input PTS into the encoder timebase so VP9/MKV millisecond
+                # timestamps never stretch output duration across mismatched timebases.
+                first_pts_s: float | None = None
+                last_out_pts: int | None = None
+                for frame_idx, frame in enumerate(in_c.decode(in_v)):
                     reformatted = frame.reformat(
                         width=out_v.width,
                         height=out_v.height,
                         format="yuv420p",
                     )
-                    reformatted.pts = frame.pts
+                    if frame.pts is not None and in_v.time_base is not None:
+                        ts_s = float(frame.pts * in_v.time_base)
+                        if first_pts_s is None:
+                            first_pts_s = ts_s
+                        scaled_pts = int(round(max(0.0, ts_s - first_pts_s) / float(out_tb)))
+                    else:
+                        scaled_pts = frame_idx
+                    if last_out_pts is not None and scaled_pts <= last_out_pts:
+                        scaled_pts = last_out_pts + 1
+                    reformatted.pts = scaled_pts
+                    reformatted.time_base = out_tb
+                    last_out_pts = scaled_pts
                     for pkt in out_v.encode(reformatted):
                         out_c.mux(pkt)
                 for pkt in out_v.encode(None):
@@ -717,12 +757,8 @@ def _ms_to_rational(ms: float, timescale: int = 48_000) -> str:
 
 
 def _fps_to_frame_duration(fps: float) -> str:
-    if abs(fps - 23.976) < 0.01:
-        return "1001/24000s"
-    if abs(fps - 29.97) < 0.01:
-        return "1001/30000s"
-    frac = Fraction(1.0 / max(1.0, float(fps))).limit_denominator(1000)
-    return f"{frac.numerator}/{frac.denominator}s"
+    rate = _fps_to_rational_rate(max(1.0, float(fps)))
+    return f"{rate.denominator}/{rate.numerator}s"
 
 
 def export_fcpxml(

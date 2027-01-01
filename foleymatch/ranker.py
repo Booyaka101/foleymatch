@@ -217,7 +217,15 @@ def normalized_envelope_xcorr(
 
 
 def _extract_region_rms_envelope(region: dict[str, Any], num_bins: int) -> np.ndarray:
-    """Compute a candidate region's RMS amplitude envelope, falling back to waveform_peaks."""
+    """Return a candidate region's RMS envelope from DuckDB cache, falling back to audio decode."""
+    cached = region.get("rms_envelope")
+    if isinstance(cached, (list, tuple, np.ndarray)) and len(cached) >= 2:
+        try:
+            arr = np.asarray(cached, dtype=np.float64).reshape(-1)
+            if arr.size >= 2 and np.all(np.isfinite(arr)):
+                return _resample_1d(arr, num_bins).astype(np.float32)
+        except (TypeError, ValueError):
+            pass
     try:
         audio_2d, sr, _ = read_audio_file(
             region["file_path"],

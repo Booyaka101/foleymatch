@@ -820,6 +820,8 @@ html, body {
 .badge-ucs { background: var(--cyan-dim); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.35); }
 .badge-tech { background: var(--bg-inset); color: var(--text-secondary); border: 1px solid var(--border); }
 .badge-lic { background: var(--green-dim); color: var(--green); border: 1px solid rgba(34, 197, 94, 0.35); }
+.badge-env { background: var(--green-dim); color: var(--green-bright); border: 1px solid rgba(74, 222, 128, 0.35); }
+.badge-sync { background: var(--cyan-dim); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.35); }
 
 .take-stepper {
   display: inline-flex;
@@ -1122,6 +1124,7 @@ html, body {
 .btn-ms.active-mute { background: var(--red-dim); border-color: var(--red); color: var(--red); }
 .btn-ms.active-solo { background: var(--amber-dim); border-color: var(--amber); color: var(--amber-bright); }
 .btn-ms.btn-snap:hover:not(:disabled) { border-color: var(--amber); color: var(--amber-bright); }
+.btn-ms.btn-snap.active-lock { background: var(--cyan-dim); border-color: var(--cyan); color: var(--cyan); }
 .btn-ms.btn-clear:hover:not(:disabled) { border-color: var(--red); color: var(--red); }
 
 .slot-controls-grid {

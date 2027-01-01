@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -19,6 +20,7 @@ from foleymatch.exporter import (
     export_reaper_rpp,
     export_wav_slice,
 )
+from foleymatch.motion import detect_video_motion
 from foleymatch.ranker import HybridRanker, SearchRequest
 from foleymatch.store import FoleyStore
 
@@ -48,13 +50,31 @@ def _build_config(args: argparse.Namespace) -> AppConfig:
     return cfg
 
 
-def _open_store(cfg: AppConfig) -> FoleyStore:
-    return FoleyStore(
+def _requested_index_dtype(args: argparse.Namespace) -> str | None:
+    cli_dtype = getattr(args, "index_dtype", None)
+    if cli_dtype:
+        return str(cli_dtype).strip().lower()
+    env_dtype = os.environ.get("FOLEYMATCH_INDEX_DTYPE")
+    if env_dtype and env_dtype.strip():
+        return env_dtype.strip().lower()
+    return None
+
+
+def _open_store(cfg: AppConfig, *, requested_dtype: str | None = None) -> FoleyStore:
+    store = FoleyStore(
         cfg.db_path,
         index_path=cfg.resolved_index_path,
         embedding_dim=cfg.embedding_dim,
-        dtype=cfg.index_dtype,
+        dtype=requested_dtype,
     )
+    if requested_dtype is not None and store.index_dtype != requested_dtype:
+        print(
+            f"Warning: existing vault index uses dtype={store.index_dtype!r}, "
+            f"ignoring requested index dtype={requested_dtype!r}. "
+            f"Run 'foleymatch repack --db \"{cfg.db_path}\" --dtype {requested_dtype}' to convert it.",
+            file=sys.stderr,
+        )
+    return store
 
 
 def _cmd_index(args: argparse.Namespace) -> int:
@@ -76,7 +96,7 @@ def _cmd_index(args: argparse.Namespace) -> int:
             current = Path(str(event.get("current_file", ""))).name
             print(f"[{processed + 1}/{total}] {current}", flush=True)
 
-    with _open_store(cfg) as store:
+    with _open_store(cfg, requested_dtype=_requested_index_dtype(args)) as store:
         summary = store.index_directory(
             target_dir,
             embedder,
@@ -114,6 +134,18 @@ def _cmd_search(args: argparse.Namespace) -> int:
     cfg = _build_config(args)
     needs_embedder = bool(args.text or args.video or args.audio)
     embedder = WeMMEmbedder(cfg, lazy=True) if needs_embedder else None
+    env_w = max(0.0, min(1.0, float(args.envelope_weight)))
+    energy_curve: list[dict[str, Any]] | None = None
+    if args.video and env_w > 0.0:
+        try:
+            energy_curve = detect_video_motion(
+                Path(args.video),
+                start_s=args.video_start,
+                end_s=args.video_end,
+            ).get("energy_curve")
+        except Exception as exc:
+            print(f"Warning: motion envelope extraction failed: {exc}", file=sys.stderr)
+            energy_curve = None
 
     request = SearchRequest(
         text=args.text,
@@ -127,6 +159,9 @@ def _cmd_search(args: argparse.Namespace) -> int:
         video_weight=args.video_weight,
         text_weight=args.text_weight,
         bm25_weight=args.bm25_weight,
+        energy_curve=energy_curve,
+        envelope_weight=env_w,
+        target_impact_ms=args.target_impact_ms,
         min_duration_ms=args.min_duration_ms,
         max_duration_ms=args.max_duration_ms,
         pack_filter=args.pack,
@@ -135,7 +170,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
         top_k=args.top,
     )
 
-    with _open_store(cfg) as store:
+    with _open_store(cfg, requested_dtype=_requested_index_dtype(args)) as store:
         ranker = HybridRanker(store, embedder=embedder)
         hits = ranker.search(request)
 
@@ -151,11 +186,17 @@ def _cmd_search(args: argparse.Namespace) -> int:
         bit_label = f"{hit.bit_depth}-bit" if hit.bit_depth else hit.subtype
         sr_khz = hit.sample_rate / 1000.0
         ucs_label = f" | ucs={hit.ucs_category}" if hit.ucs_category else ""
+        env_label = f", env={hit.envelope_score:.3f}" if (env_w > 0.0 or hit.envelope_score > 0.0) else ""
+        align_label = (
+            f" | offset={hit.recommended_offset_ms}ms (peak={hit.transient_peak_ms}ms)"
+            if hit.recommended_offset_ms is not None
+            else ""
+        )
         print(
             f"{rank:2d}. [#{hit.region_id}] score={hit.score:.4f} "
-            f"(vec={hit.vector_score:.3f}, bm25={hit.bm25_score:.3f}) | "
+            f"(vec={hit.vector_score:.3f}, bm25={hit.bm25_score:.3f}{env_label}) | "
             f"{hit.filename} [{hit.start_ms}-{hit.end_ms}ms, {hit.duration_ms}ms] | "
-            f"{sr_khz:g}kHz {bit_label} | pack={hit.pack}{ucs_label}"
+            f"{sr_khz:g}kHz {bit_label} | pack={hit.pack}{ucs_label}{align_label}"
         )
     return 0
 
@@ -277,6 +318,21 @@ def _cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_repack(args: argparse.Namespace) -> int:
+    cfg = _build_config(args)
+    with _open_store(cfg, requested_dtype=None) as store:
+        result = store.repack_index(args.dtype, save=True)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"Repacked index {result['previous_dtype']} -> {result['index_dtype']} "
+            f"({result['vector_count']} vector(s), "
+            f"{result['previous_index_bytes']} -> {result['index_bytes']} bytes)."
+        )
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -336,6 +392,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--video-weight", type=float, default=0.7, help="Weight for video embedding.")
     p_search.add_argument("--text-weight", type=float, default=0.3, help="Weight for text embedding.")
     p_search.add_argument("--bm25-weight", type=float, default=0.25, help="Weight for BM25 lexical fusion.")
+    p_search.add_argument(
+        "--envelope-weight",
+        type=float,
+        default=0.0,
+        help="Weight for video-to-audio RMS envelope ZNCC reranking (0.0-1.0).",
+    )
+    p_search.add_argument(
+        "--target-impact-ms",
+        type=int,
+        help="Target visual impact timestamp (ms) for transient-peak alignment.",
+    )
+    p_search.add_argument(
+        "--index-dtype",
+        choices=("f32", "f16", "i8"),
+        help="Expected USearch HNSW scalar dtype (warns if existing vault differs).",
+    )
     p_search.add_argument("--min-duration-ms", type=int, help="Minimum region duration filter (ms).")
     p_search.add_argument("--max-duration-ms", type=int, help="Maximum region duration filter (ms).")
     p_search.add_argument("--pack", help="Filter by pack name.")
@@ -376,6 +448,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--project-name", default="FoleyMatch_Export", help="DAW project name.")
     p_export.add_argument("--fps", type=float, default=24.0, help="Timeline frame rate.")
     p_export.set_defaults(func=_cmd_export)
+
+    # repack
+    p_repack = sub.add_parser(
+        "repack",
+        help="Convert an existing vault USearch index to f32, f16, or i8 scalar quantization.",
+    )
+    p_repack.add_argument(
+        "--dtype",
+        required=True,
+        choices=("f32", "f16", "i8"),
+        help="Target USearch scalar quantization dtype.",
+    )
+    p_repack.add_argument("--db", help="Path to DuckDB vault file.")
+    p_repack.add_argument("--json", action="store_true", help="Output repack summary as JSON.")
+    p_repack.set_defaults(func=_cmd_repack)
 
     # serve
     p_serve = sub.add_parser("serve", help="Run the FoleyMatch local studio web UI and API server.")
