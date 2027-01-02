@@ -75,6 +75,21 @@
     gpuLed: document.getElementById("gpu-led"),
     vaultStatsText: document.getElementById("vault-stats-text"),
     gpuStatusText: document.getElementById("gpu-status-text"),
+    tabWorkbench: document.getElementById("tab-workbench"),
+    themeToggle: document.getElementById("theme-toggle"),
+    iconSun: document.getElementById("icon-sun"),
+    iconMoon: document.getElementById("icon-moon"),
+
+    mResults: document.getElementById("m-results"),
+    mTopScore: document.getElementById("m-top-score"),
+    mMotionHits: document.getElementById("m-motion-hits"),
+    mAbSpan: document.getElementById("m-ab-span"),
+    mSlots: document.getElementById("m-slots"),
+    mFps: document.getElementById("m-fps"),
+
+    optAutoAudition: document.getElementById("opt-auto-audition"),
+    optIndexDtype: document.getElementById("opt-index-dtype"),
+    optEmbedDim: document.getElementById("opt-embed-dim"),
 
     searchForm: document.getElementById("search-form"),
     searchText: document.getElementById("search-text"),
@@ -94,6 +109,9 @@
     shortcutsModal: document.getElementById("shortcuts-modal"),
     btnCloseShortcuts: document.getElementById("btn-close-shortcuts"),
     indexerDrawer: document.getElementById("indexer-drawer"),
+    drawerScrim: document.getElementById("drawer-scrim"),
+    drawerVaultStat: document.getElementById("drawer-vault-stat"),
+    drawerIndexStat: document.getElementById("drawer-index-stat"),
     indexDirInput: document.getElementById("index-dir-input"),
     btnStartIndex: document.getElementById("btn-start-index"),
     btnCloseIndexer: document.getElementById("btn-close-indexer"),
@@ -146,6 +164,129 @@
     rackSlots: document.getElementById("rack-slots"),
     toast: document.getElementById("toast"),
   };
+
+  // Theme Persistence & Canvas Palette Sync (Booyaka v3)
+  function readStorage(k) {
+    try { return window.localStorage.getItem(k); } catch (_) { return null; }
+  }
+
+  function writeStorage(k, v) {
+    try { window.localStorage.setItem(k, v); } catch (_) {}
+  }
+
+  function currentTheme() {
+    const t = document.documentElement.dataset.theme;
+    if (t === "dark" || t === "light") return t;
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+
+  function getThemePalette() {
+    const cs = getComputedStyle(document.documentElement);
+    const pick = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
+    return {
+      bg: pick("--bg", "#0c0c0d"),
+      surface: pick("--surface", "#131315"),
+      canvasBg: pick("--canvas-bg", "#0c0c0d"),
+      canvasFade: pick("--canvas-fade", "rgba(12, 12, 13, 0.62)"),
+      border: pick("--border", "rgba(255, 255, 255, 0.08)"),
+      borderStrong: pick("--border-strong", "rgba(255, 255, 255, 0.15)"),
+      ink: pick("--ink", "#f4f4f6"),
+      accent: pick("--accent", "#f06a43"),
+      accentSoft: pick("--accent-soft", "rgba(240, 106, 67, 0.18)"),
+      forest: pick("--forest", "#34d399"),
+      ochre: pick("--ochre", "#fbbf24"),
+      ochreSoft: pick("--ochre-soft", "rgba(251, 191, 36, 0.18)"),
+      crimson: pick("--crimson", "#f87171"),
+      steel: pick("--steel", "#60a5fa"),
+    };
+  }
+
+  function syncThemeUI() {
+    const dark = currentTheme() === "dark";
+    if (el.iconSun) el.iconSun.classList.toggle("hidden", !dark);
+    if (el.iconMoon) el.iconMoon.classList.toggle("hidden", dark);
+    if (el.themeToggle) {
+      el.themeToggle.title = dark ? "Switch to Pure Paper (light)" : "Switch to Crisp Obsidian (dark)";
+    }
+  }
+
+  function broadcastTheme(theme) {
+    document.querySelectorAll("iframe").forEach((frame) => {
+      if (frame.contentWindow) {
+        try {
+          frame.contentWindow.postMessage({ type: "booyaka:theme", theme }, window.location.origin);
+        } catch (_) {}
+      }
+    });
+  }
+
+  function redrawThemedCanvases() {
+    renderMotionOverlay();
+    renderMultiTrackTimeline();
+    el.resultsList.querySelectorAll(".hit-card").forEach((card) => {
+      const idx = Number(card.dataset.hitIndex);
+      const hit = state.hits[idx];
+      const canvas = card.querySelector(".hit-wave-wrap canvas");
+      if (canvas && hit) {
+        drawWaveformCanvas(canvas, hit.waveform_peaks, null);
+      }
+    });
+  }
+
+  function applyTheme(next, persist = true) {
+    if (next !== "dark" && next !== "light") return;
+    document.documentElement.dataset.theme = next;
+    if (persist) writeStorage("booyaka:theme", next);
+    syncThemeUI();
+    broadcastTheme(next);
+    requestAnimationFrame(redrawThemedCanvases);
+  }
+
+  function initThemeSync() {
+    const saved = readStorage("booyaka:theme");
+    if (saved === "dark" || saved === "light") {
+      document.documentElement.dataset.theme = saved;
+    }
+    syncThemeUI();
+
+    window.addEventListener("message", (ev) => {
+      if (ev.origin !== window.location.origin) return;
+      const data = ev.data;
+      if (data && data.type === "booyaka:theme" && (data.theme === "dark" || data.theme === "light")) {
+        applyTheme(data.theme, true);
+      }
+    });
+
+    if (window.matchMedia) {
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      const onChange = () => {
+        if (!readStorage("booyaka:theme")) {
+          syncThemeUI();
+          requestAnimationFrame(redrawThemedCanvases);
+        }
+      };
+      if (mq.addEventListener) mq.addEventListener("change", onChange);
+    }
+  }
+
+  function updateMetricLedger() {
+    if (el.mResults) el.mResults.textContent = String(state.hits.length);
+    if (el.mTopScore) {
+      el.mTopScore.textContent = state.hits.length > 0
+        ? `${(Number(state.hits[0].score || 0) * 100).toFixed(1)}%`
+        : "-";
+    }
+    if (el.mMotionHits) el.mMotionHits.textContent = String(state.motionEvents.length);
+    if (el.mAbSpan) {
+      const span = Math.max(0, (state.abOut || 0) - (state.abIn || 0));
+      el.mAbSpan.textContent = `${span.toFixed(3)}s`;
+    }
+    if (el.mSlots) {
+      const active = state.slots.filter((s) => s.hit !== null).length;
+      el.mSlots.textContent = `${active}/3`;
+    }
+    if (el.mFps) el.mFps.textContent = String(formatFps(getVideoFps()));
+  }
 
   // Utilities
   let toastTimer = null;
@@ -272,20 +413,21 @@
       }
       const w = canvas.width;
       const h = canvas.height;
-      g.fillStyle = "#0e1118";
+      const pal = getThemePalette();
+      g.fillStyle = pal.canvasBg;
       g.fillRect(0, 0, w, h);
 
       const levelW = Math.min(w, Math.round(peak * w * 1.6));
       if (levelW > 0) {
         const grad = g.createLinearGradient(0, 0, w, 0);
-        grad.addColorStop(0, "#22c55e");
-        grad.addColorStop(0.75, "#f59e0b");
-        grad.addColorStop(1, "#ef4444");
+        grad.addColorStop(0, pal.forest);
+        grad.addColorStop(0.75, pal.ochre);
+        grad.addColorStop(1, pal.crimson);
         g.fillStyle = grad;
         g.fillRect(0, 1, levelW, h - 2);
       }
 
-      g.fillStyle = "rgba(255,255,255,0.14)";
+      g.fillStyle = pal.borderStrong;
       for (let x = 16; x < w; x += 16) g.fillRect(x, 0, 1, h);
       requestAnimationFrame(draw);
     }
@@ -493,10 +635,11 @@
     g.save();
     g.scale(dpr, dpr);
 
+    const pal = getThemePalette();
     if (!options.transparentBg) {
-      g.fillStyle = "#0d1017";
+      g.fillStyle = pal.canvasBg;
       g.fillRect(0, 0, cssW, cssH);
-      g.strokeStyle = "rgba(148, 163, 184, 0.14)";
+      g.strokeStyle = pal.borderStrong;
       g.lineWidth = 1;
       g.beginPath();
       g.moveTo(0, cssH / 2);
@@ -519,7 +662,7 @@
     const slice = options.cropToTrim ? arr.slice(startIdx, endIdx) : arr;
     const barW = cssW / Math.max(1, slice.length);
     const midY = cssH / 2;
-    const primaryColor = options.waveColor || "#38bdf8";
+    const primaryColor = options.waveColor || pal.steel;
 
     for (let i = 0; i < slice.length; i++) {
       const frac = i / slice.length;
@@ -527,14 +670,14 @@
       const halfH = amp * (cssH * 0.44);
       const x = i * barW;
       const beforePlay = playheadFrac !== null && frac <= playheadFrac;
-      g.fillStyle = beforePlay ? "#fbbf24" : primaryColor;
+      g.fillStyle = beforePlay ? pal.accent : primaryColor;
       g.fillRect(x, midY - halfH, Math.max(1, barW - 0.6), halfH * 2);
     }
 
     // Draw fade-in / fade-out wedges if provided
     if (options.fadeInFrac > 0) {
       const fw = Math.min(cssW * 0.45, options.fadeInFrac * cssW);
-      g.fillStyle = "rgba(11, 13, 17, 0.55)";
+      g.fillStyle = pal.canvasFade;
       g.beginPath();
       g.moveTo(0, 0);
       g.lineTo(fw, 0);
@@ -544,7 +687,7 @@
     }
     if (options.fadeOutFrac > 0) {
       const fw = Math.min(cssW * 0.45, options.fadeOutFrac * cssW);
-      g.fillStyle = "rgba(11, 13, 17, 0.55)";
+      g.fillStyle = pal.canvasFade;
       g.beginPath();
       g.moveTo(cssW, 0);
       g.lineTo(cssW - fw, 0);
@@ -555,7 +698,7 @@
 
     if (playheadFrac !== null) {
       const px = playheadFrac * cssW;
-      g.fillStyle = "#ffffff";
+      g.fillStyle = pal.ink;
       g.fillRect(px - 1, 0, 2, cssH);
     }
     g.restore();
@@ -579,7 +722,14 @@
         const modeNote = m.configured_model_variant ? ` (config: ${m.configured_model_variant})` : "";
         el.vaultBadge.title = `Model: ${m.model_id}${modeNote} | Device: ${gpuLabel}`;
       }
-      el.gpuLed.className = "led " + (data.region_count > 0 ? "led-ready" : "led-busy");
+      el.gpuLed.className = "telem-dot " + (data.region_count > 0 ? "led-ready" : "led-busy");
+      const dtype = data.index_dtype || "f32";
+      const dim = m.embedding_dim || 512;
+      if (el.drawerVaultStat) el.drawerVaultStat.textContent = `${data.file_count} files / ${data.region_count} regions`;
+      if (el.drawerIndexStat) el.drawerIndexStat.textContent = `${dim}d / ${dtype}`;
+      if (el.optIndexDtype) el.optIndexDtype.textContent = dtype;
+      if (el.optEmbedDim) el.optEmbedDim.textContent = `${dim}d`;
+      updateMetricLedger();
 
       // Pack filter
       const prevPack = el.packFilter.value;
@@ -598,7 +748,7 @@
       // UCS Category Chips
       renderUcsChips(Array.isArray(data.ucs_categories) ? data.ucs_categories : []);
     } catch (_) {
-      el.gpuLed.className = "led led-err";
+      el.gpuLed.className = "telem-dot led-err";
       el.gpuStatusText.textContent = "Server offline";
     }
   }
@@ -755,11 +905,12 @@
     const g = canvas.getContext("2d");
     g.clearRect(0, 0, w, h);
     if (state.motionCurve.length > 1) {
+      const pal = getThemePalette();
       const vals = state.motionCurve.map((v) =>
         typeof v === "object" && v !== null ? Number(v.energy) || 0 : Number(v) || 0
       );
       const maxVal = Math.max(0.01, ...vals);
-      g.fillStyle = "rgba(245, 158, 11, 0.25)";
+      g.fillStyle = pal.ochreSoft;
       g.beginPath();
       g.moveTo(0, h);
       vals.forEach((val, idx) => {
@@ -772,6 +923,7 @@
       g.fill();
     }
 
+    updateMetricLedger();
     if (dur <= 0) return;
 
     for (const ev of state.motionEvents) {
@@ -821,9 +973,17 @@
     return Math.round(nearest.time_ms ?? nearest.time_s * 1000);
   }
 
-  // Folder Indexer
+  // Folder Indexer (Slide-Over Drawer)
   function setIndexerOpen(open) {
-    el.indexerDrawer.classList.toggle("hidden", !open);
+    el.indexerDrawer.classList.toggle("open", open);
+    el.indexerDrawer.setAttribute("aria-hidden", String(!open));
+    if (el.drawerScrim) el.drawerScrim.classList.toggle("hidden", !open);
+    if (el.tabWorkbench) {
+      el.tabWorkbench.classList.toggle("active", !open);
+      el.tabWorkbench.setAttribute("aria-selected", String(!open));
+    }
+    el.btnToggleIndexer.classList.toggle("active", open);
+    el.btnToggleIndexer.setAttribute("aria-selected", String(open));
   }
 
   async function triggerIndex() {
@@ -996,6 +1156,7 @@
     }
 
     updateRackPlayheadPosition(cur * 1000);
+    updateMetricLedger();
   }
 
   function updateRackPlayheadPosition(currentMs) {
@@ -1254,8 +1415,10 @@
   function renderResults() {
     stopHitAudition();
     if (state.hits.length === 0) {
+      updateMetricLedger();
       el.resultsList.innerHTML = `
-        <div class="empty-state">
+        <div class="empty-state card">
+          <span class="idle-eyebrow">No Matches</span>
           <p class="empty-title">No matching regions found</p>
           <p class="empty-sub">Try clearing the UCS chip, broadening duration filters, or indexing an SFX library folder.</p>
         </div>
@@ -1263,6 +1426,7 @@
       return;
     }
 
+    updateMetricLedger();
     el.resultsList.innerHTML = "";
     state.hits.forEach((hit, idx) => {
       const card = document.createElement("article");
@@ -1332,10 +1496,10 @@
             <canvas width="195" height="40"></canvas>
           </div>
           <div class="hit-actions">
-            <button type="button" class="btn btn-secondary btn-xs btn-audition">Play</button>
-            <button type="button" class="btn btn-ghost btn-xs btn-similar" title="Find acoustically similar SFX (R)">~ Sim</button>
-            <button type="button" class="btn btn-amber btn-xs btn-spot">+ Spot</button>
-            <button type="button" class="btn btn-ghost btn-xs btn-info" title="Inspect BWF / iXML / UCS metadata">${isExpanded ? "Hide" : "Info"}</button>
+            <button type="button" class="bar-btn bar-btn-xs btn-audition">Play</button>
+            <button type="button" class="bar-btn bar-btn-xs btn-similar" title="Find acoustically similar SFX (R)">~ Sim</button>
+            <button type="button" class="bar-btn bar-btn-xs bar-btn-primary btn-spot">+ Spot</button>
+            <button type="button" class="bar-btn bar-btn-xs btn-info" title="Inspect BWF / iXML / UCS metadata">${isExpanded ? "Hide" : "Info"}</button>
           </div>
         </div>
         ${isExpanded ? buildBwfInspectorHtml(hit) : ""}
@@ -1413,7 +1577,8 @@
       el.timelineRuler.appendChild(mark);
     }
 
-    const waveColors = ["#fbbf24", "#38bdf8", "#4ade80"];
+    const pal = getThemePalette();
+    const waveColors = [pal.accent, pal.steel, pal.forest];
     const laneEls = el.timelineLanes.querySelectorAll(".timeline-lane");
 
     state.slots.forEach((slot, idx) => {
@@ -1564,6 +1729,7 @@
   function renderRackSlots() {
     el.rackSlots.innerHTML = "";
     const maxOffsetMs = Math.max(10000, getTimelineDurationMs());
+    updateMetricLedger();
 
     state.slots.forEach((slot) => {
       const card = document.createElement("div");
@@ -1891,23 +2057,40 @@
       }
     });
 
-    // Shortcuts modal
+    // Theme toggle
+    if (el.themeToggle) {
+      el.themeToggle.addEventListener("click", () => {
+        applyTheme(currentTheme() === "dark" ? "light" : "dark", true);
+      });
+    }
+
+    // Shortcuts popover
     const toggleShortcuts = (show) => {
       const next = show !== undefined ? show : el.shortcutsModal.classList.contains("hidden");
       el.shortcutsModal.classList.toggle("hidden", !next);
     };
     el.btnShortcuts.addEventListener("click", () => toggleShortcuts());
     el.btnCloseShortcuts.addEventListener("click", () => toggleShortcuts(false));
-    el.shortcutsModal.addEventListener("click", (e) => {
-      if (e.target === el.shortcutsModal) toggleShortcuts(false);
-    });
 
-    // Indexer Drawer
+    // Indexer Drawer (Slide-Over)
     el.btnToggleIndexer.addEventListener("click", () => {
-      setIndexerOpen(el.indexerDrawer.classList.contains("hidden"));
+      setIndexerOpen(!el.indexerDrawer.classList.contains("open"));
     });
+    if (el.tabWorkbench) {
+      el.tabWorkbench.addEventListener("click", () => setIndexerOpen(false));
+    }
+    if (el.vaultBadge) {
+      el.vaultBadge.addEventListener("click", () => setIndexerOpen(true));
+    }
+    if (el.drawerScrim) {
+      el.drawerScrim.addEventListener("click", () => setIndexerOpen(false));
+    }
     el.btnCloseIndexer.addEventListener("click", () => setIndexerOpen(false));
     el.btnStartIndex.addEventListener("click", triggerIndex);
+
+    window.addEventListener("resize", () => {
+      requestAnimationFrame(redrawThemedCanvases);
+    });
 
     // Video Dropzone & Input
     el.videoDropzone.addEventListener("click", () => el.videoFileInput.click());
@@ -1972,6 +2155,7 @@
     el.btnLoopToggle.addEventListener("click", () => {
       state.loopEnabled = !state.loopEnabled;
       el.btnLoopToggle.classList.toggle("active", state.loopEnabled);
+      el.btnLoopToggle.classList.toggle("is-active", state.loopEnabled);
     });
 
     // Click Timeline Ruler to seek video
@@ -2027,16 +2211,30 @@
       btn.addEventListener("click", () => triggerExport(btn.dataset.export));
     });
 
-    // Keyboard-First Soundminer / REAPER Transport
+    // Keyboard-First Soundminer / REAPER Transport + Booyaka v3 Shortcuts
     window.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         toggleShortcuts(false);
+        setIndexerOpen(false);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        if (!el.btnMatchVideo.disabled) {
+          executeSearch({ includeVideo: true });
+        } else if (!el.btnSearch.disabled) {
+          executeSearch({ includeVideo: false });
+        }
         return;
       }
       const tag = document.activeElement?.tagName;
       if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
 
-      if (e.key === "?") {
+      if (e.key === "/") {
+        e.preventDefault();
+        el.searchText.focus();
+        el.searchText.select();
+      } else if (e.key === "?") {
         e.preventDefault();
         toggleShortcuts();
       } else if (e.code === "Space") {
@@ -2063,12 +2261,14 @@
       } else if (e.key === "ArrowUp") {
         if (state.hits.length > 0) {
           e.preventDefault();
-          selectHitIndex(Math.max(0, state.selectedHitIndex - 1), true);
+          const autoAud = !el.optAutoAudition || el.optAutoAudition.checked;
+          selectHitIndex(Math.max(0, state.selectedHitIndex - 1), autoAud);
         }
       } else if (e.key === "ArrowDown") {
         if (state.hits.length > 0) {
           e.preventDefault();
-          selectHitIndex(Math.min(state.hits.length - 1, state.selectedHitIndex + 1), true);
+          const autoAud = !el.optAutoAudition || el.optAutoAudition.checked;
+          selectHitIndex(Math.min(state.hits.length - 1, state.selectedHitIndex + 1), autoAud);
         }
       } else if (e.key === "1" || e.key === "2" || e.key === "3") {
         const hit = state.hits[Math.max(0, state.selectedHitIndex)];
@@ -2091,6 +2291,7 @@
       } else if (e.key === "l" || e.key === "L") {
         state.loopEnabled = !state.loopEnabled;
         el.btnLoopToggle.classList.toggle("active", state.loopEnabled);
+        el.btnLoopToggle.classList.toggle("is-active", state.loopEnabled);
       }
     });
 
@@ -2099,10 +2300,12 @@
 
   // Bootstrap
   function init() {
+    initThemeSync();
     bindEvents();
     renderRackSlots();
     renderMultiTrackTimeline();
     updateVideoTimelineUI();
+    updateMetricLedger();
     startVideoSyncLoop();
     fetchStats();
     fetchDemos();
