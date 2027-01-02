@@ -2,7 +2,7 @@
   "title": "FoleyMatch",
   "repo_slug": "foleymatch",
   "category": "OMNIMODAL SFX",
-  "meta_right": "v0.3.0 · PYTHON / CUDA · APACHE-2.0",
+  "meta_right": "v0.4.0 · PYTHON / CUDA · APACHE-2.0",
   "tagline": "Local silent-video-to-SFX retrieval and audition workstation on WeMM-Embedding-Omni, DuckDB, and USearch.",
   "schematic": "media",
   "status": "ok",
@@ -14,7 +14,7 @@
   ],
   "buttons": [
     {"label": "QUICKSTART", "primary": true},
-    {"label": "RELEASE v0.3.0"},
+    {"label": "RELEASE v0.4.0"},
     {"label": "ARCHITECTURE"}
   ],
   "pipeline": [
