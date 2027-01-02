@@ -2,6 +2,21 @@
 
 All notable changes to FoleyMatch are documented in this file.
 
+## [0.4.0] - 2027-01-02
+
+### Added
+- **Booyaka v3 Design System & Light/Dark Themes (`foleymatch/static/index.html`, `foleymatch/static/styles.css`, `foleymatch/static/app.js`)**:
+  - Replaced the legacy dark theme with Pure Paper (light) and Crisp Obsidian (dark) palettes using Signal Terracotta accents and zero CDN dependencies.
+  - Added theme persistence under `localStorage["booyaka:theme"]`, `prefers-color-scheme` fallback, same-origin iframe `postMessage` sync, and `?embed=1` chrome hiding.
+  - Rebuilt the studio around Shell B workbench layout: 46px top instrument bar with Match / Index Library mode tabs, left control rail (`01 / Video Source`, `02 / Query & Weights`, `03 / Options` with sticky footer actions), hairline metric ledger (`Results`, `Top Score`, `Hits`, `A-B Span`, `Slots`, `FPS`), slide-over Folder Indexer drawer, and shortcuts popover.
+  - Synced waveform, playhead, level meter, motion energy curve, and timeline lane colors to live CSS tokens via `getThemePalette()` with automatic redraw on theme change or resize.
+  - Added `Ctrl+Enter` (match/search), `/` (focus query), `?` (shortcuts), `Esc` (close drawer/popover), and the `Auto-audition on arrow keys` option toggle.
+
+### Fixed
+- **Initial Telemetry LED Class & Filter Layout (`foleymatch/static/index.html`, `foleymatch/static/styles.css`)**:
+  - Aligned the initial `#gpu-led` class with `.telem-dot.led-idle`.
+  - Retained wider duration filter inputs (`68px` columns in `.filter-grid`) and full-span `Info` button layout in `.hit-actions`.
+
 ## [0.3.0] - 2027-01-01
 
 ### Added
